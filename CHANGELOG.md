@@ -10,10 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Behaviour change: a URL with an `@` only in its path or query is no longer refused; a URL requests cannot prepare (a bad port, no host) is refused at construction.** Userinfo (`@` in the authority) stays refused.
 
 ### Fixed
-- **A URL's query, fragment and userinfo never reach a message.** A bad port (or any URL requests cannot prepare) is refused when the client is built (`RequestNotSent`, exit 1) with a fixed message; before, requests' own error repeated the whole URL, query included. Every build and transport error text now has the client URL's userinfo, query and fragment taken out.
-- **A redirect error prints the `Location` without userinfo, query and fragment** (`redact_url`), and `agent-info` shows the configured URL the same way.
-- **A Ctrl-C while `exec` allocates its capture buffers after the login is `may_have_run` (exit 4)**, like anywhere else in the guarded region; the allocation moved inside it.
-- **A raw login error no longer echoes the password**: the server's message has the password replaced by `***`.
+- **One `display_url` and one `scrub` decide what of an address or a secret reaches output** (`odoo_cli/redact.py`). `display_url` shows scheme, host, port and path only (never userinfo, query or fragment; `<invalid url>` when nothing can be shown) and is used by client errors, redirect errors, `agent-info` and `config list/show/current/delete`. `scrub` replaces the configured address in every spelling requests or urllib3 print (as configured, normalised, percent-decoded or -encoded), its userinfo, query and fragment, the password, and the userinfo/query of any other URL in the text; it runs on build, transport, redirect, login and Odoo error messages and at the output boundaries (top-level handler, `exec`, `agent-info`, `config test`).
+- `--json` `details` of an unexpected error is the scrubbed one-line message, no longer the chained traceback.
+- A malformed `Location` that requests rejects while parsing is `RequestMayHaveRun` (exit 4) with the Location shown through `display_url`.
+- A URL requests cannot prepare (a bad port, no host) is refused at construction with a fixed message that names the address through `display_url`; a bare `https://` gives the same ordinary invalid-URL error.
+- `exec` signs in inside the one guarded region and allocates its capture buffers there, so a Ctrl-C at any step after the sign-in is `may_have_run` (exit 4).
 
 ## [2.3.0] - 2026-12-12
 

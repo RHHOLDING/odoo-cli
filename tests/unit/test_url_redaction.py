@@ -7,6 +7,7 @@ import requests
 from click.testing import CliRunner
 
 import odoo_cli.client as client_module
+from odoo_cli.redact import display_url
 from odoo_cli.client import OdooClient, RequestMayHaveRun, RequestNotSent
 
 SECRET = "SECRETQ123"
@@ -71,8 +72,8 @@ def test_a_redirect_error_does_not_print_userinfo_or_query_of_the_location(locat
 
 
 def test_redact_url():
-    assert client_module.redact_url(f"https://u:p@h.example:99999/a?b={SECRET}#c") == "https://h.example:99999/a"
-    assert client_module.redact_url("https://h.example/a@b") == "https://h.example/a@b"
+    assert display_url(f"https://u:p@h.example:99999/a?b={SECRET}#c") == "https://h.example:99999/a"
+    assert display_url("https://h.example/a@b") == "https://h.example/a@b"
 
 
 def test_agent_info_shows_the_configured_url_without_query_or_fragment():

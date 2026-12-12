@@ -8,6 +8,15 @@ from click.testing import CliRunner
 import json
 
 
+@pytest.fixture(autouse=True)
+def _fresh_scrub_registry():
+    """The addresses and passwords a process registers for scrubbing belong to one run, not to the next test."""
+    from odoo_cli import redact
+    redact._registered.clear()
+    yield
+    redact._registered.clear()
+
+
 @pytest.fixture
 def cli_runner():
     """Provide a Click CLI test runner"""

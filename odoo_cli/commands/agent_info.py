@@ -12,7 +12,7 @@ Provides everything an LLM needs to start working with Odoo:
 import json as json_lib
 import click
 
-from odoo_cli.client import redact_url
+from odoo_cli.redact import display_url, scrub
 
 
 @click.command('agent-info')
@@ -63,7 +63,7 @@ def agent_info(ctx, output_json: bool):
         else:
             connection_status = "not_authenticated"
     except Exception as e:
-        connection_status = f"error: {str(e)}"
+        connection_status = f"error: {scrub(e)}"
 
     # Build comprehensive response
     response = {
@@ -76,7 +76,7 @@ def agent_info(ctx, output_json: bool):
         "connection": {
             "status": connection_status,
             "server_version": server_version,
-            "url": redact_url(client.url) if hasattr(client, 'url') else None,
+            "url": display_url(client.url) if hasattr(client, 'url') else None,
             "database": client.db if hasattr(client, 'db') else None,
             "user_id": user_id,
         },

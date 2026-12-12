@@ -23,6 +23,8 @@ from typing import Optional, Dict, Any, List, Tuple, Union
 
 import requests
 
+from odoo_cli.redact import display_url, register, scrub
+
 logger = logging.getLogger(__name__)
 
 
@@ -300,33 +302,8 @@ def _valid_timeout(timeout: Any) -> bool:
         i is None or (isinstance(i, (int, float)) and not isinstance(i, bool) and 0 < i <= threading.TIMEOUT_MAX) for i in items)
 
 
-def redact_url(url: Any) -> str:
-    """A URL for display: no userinfo, query or fragment. Plain string work, so it never fails and never echoes the
-    input, whatever the url looks like (a bad port, no scheme, a relative Location)."""
-    text = str(url)
-    text = re.split(r"[?#]", text, maxsplit=1)[0]
-    match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*://|//)?([^/]*)(.*)$", text, re.DOTALL)
-    if not match:
-        return "<unreadable url>"
-    scheme, authority, path = match.groups()
-    if scheme:
-        authority = authority.rpartition("@")[2]
-    return f"{scheme or ''}{authority}{path}"
-
-
-def _redacted_text(error: BaseException, url: Optional[str]) -> str:
-    """The text of an error with the url's userinfo, query and fragment taken out (requests repeats the whole url)."""
-    message = str(error)
-    if url:
-        message = message.replace(url, redact_url(url))
-        for part in re.split(r"[?#]", url)[1:]:
-            if part:
-                message = message.replace(part, "<redacted>")
-    return message
-
-
-def _not_built(error: BaseException, url: Optional[str] = None) -> 'RequestNotSent':
-    return RequestNotSent(f"Request not sent: it could not be built ({type(error).__name__}: {_redacted_text(error, url)})")
+def _not_built(error: BaseException) -> 'RequestNotSent':
+    return RequestNotSent(f"Request not sent: it could not be built ({type(error).__name__}: {scrub(error)})")
 
 
 # Set once the first request of this process is handed to the transport, never cleared: after that point a
@@ -383,19 +360,23 @@ class OdooClient:
             readonly: If True, block all write operations (default: False)
             profile: Name of the profile the settings came from, for error messages only
         """
+        register(url, password)
+        url = url.strip()
         # Ensure URL has a protocol
         if not re.match(r"^https?://", url, re.IGNORECASE):
             url = f"https://{url}"
 
-        # Remove trailing slash from URL if present
-        url = url.rstrip("/")
+        # Remove trailing slash from URL if present (after the scheme: a bare 'https://' keeps its delimiter)
+        scheme, delimiter, rest = url.partition("://")
+        url = f"{scheme}{delimiter}{rest.rstrip('/')}"
+        register(url, password)
 
         # A url with user:password@ would put a credential into every message that repeats the url: refused before
         # anything is sent, on the plain string (no parser that could disagree with requests about where the
         # authority ends, or echo the url in its own error), and the message never prints the url. No base url
         # has userinfo, so an '@' in the authority is refused (a literal '@' in the path or query is not userinfo).
         where = profile or 'this connection'
-        if '@' in re.split(r"[/?#]", url.split("://", 1)[1], maxsplit=1)[0]:
+        if '@' in re.split(r"[/?#]", url.partition("://")[2], maxsplit=1)[0]:
             raise RequestNotSent(
                 f"Request not sent: the Odoo URL of {where} carries credentials "
                 f"(user:password@host). Remove them from the URL and set the profile's username and password instead."
@@ -409,7 +390,7 @@ class OdooClient:
                 raise ValueError("no host")
             requests.Request('POST', f"{url}/jsonrpc").prepare()
         except Exception:
-            raise RequestNotSent(f"Request not sent: the Odoo URL of {where} is not a valid URL.") from None
+            raise RequestNotSent(f"Request not sent: the Odoo URL of {where} is not a valid URL ({display_url(url)}).") from None
 
         self.url = url
         self.db = db
@@ -464,7 +445,7 @@ class OdooClient:
             self.session.get_adapter(prepared.url)
             return prepared
         except (ValueError, TypeError, UnicodeError, requests.exceptions.RequestException) as e:
-            raise _not_built(e, self.url) from e
+            raise _not_built(e) from e
 
     def _still_running(self, body: str) -> 'ServerStillRunningTimeout':
         request = _sent_request(body)
@@ -479,10 +460,6 @@ class OdooClient:
             f"call until it finishes and holds a worker meanwhile; it was not sent again. Do not "
             f"resend it at once: narrow the query (date window, ids) or raise --timeout."
         )
-
-    def _redact(self, error: BaseException) -> str:
-        """An error text without this client's url: userinfo, query and fragment never reach a message."""
-        return _redacted_text(error, self.url)
 
     def _transport(self, body: str) -> 'requests.Response':
         """
@@ -503,15 +480,15 @@ class OdooClient:
             if _is_read_timeout(e):
                 raise self._still_running(body) from e
             if _never_sent(e):
-                raise RequestNotSent(f"Request not sent: the connection to Odoo could not be opened ({self._redact(e)})") from e
+                raise RequestNotSent(f"Request not sent: the connection to Odoo could not be opened ({scrub(e)})") from e
             raise RequestMayHaveRun(
                 f"The connection broke after the request may have been sent: it may have run on the server. It "
-                f"was sent once and not again. Check the result before you repeat it. ({self._redact(e)})"
+                f"was sent once and not again. Check the result before you repeat it. ({scrub(e)})"
             ) from e
         except Exception as e:
             raise RequestMayHaveRun(
                 f"The request failed in a way that does not show whether it reached the server ({type(e).__name__}: "
-                f"{self._redact(e)}): it may have run. It was sent once and not again. Check the result before you repeat it."
+                f"{scrub(e)}): it may have run. It was sent once and not again. Check the result before you repeat it."
             ) from e
         # urllib3 1.26 does not enforce the declared Content-Length unless asked to: a body that ended early is
         # not an answer, even when what arrived parses as JSON.
@@ -528,7 +505,7 @@ class OdooClient:
         status = getattr(response, 'status_code', None)
         if isinstance(status, int) and 300 <= status < 400:
             # JSON-RPC never needs a redirect, and following one would send the POST again to another address.
-            location = redact_url(response.headers.get('Location'))
+            location = display_url(response.headers.get('Location'))
             raise RequestMayHaveRun(
                 f"{self.hostname} answered HTTP {status} with Location "
                 f"{location!r}. The redirect was not followed and the request was not "
@@ -576,7 +553,7 @@ class OdooClient:
             if "error" in data:
                 error_info = data.get("error", {})
                 raise ValueError(
-                    f"Authentication failed: {self._without_password(error_info.get('message', 'Unknown error'))}"
+                    f"Authentication failed: {scrub(error_info.get('message', 'Unknown error'))}"
                 )
 
             self.uid = data.get("result")
@@ -589,12 +566,7 @@ class OdooClient:
         except (RequestMayHaveRun, RequestNotSent):
             raise
         except requests.exceptions.RequestException as e:
-            raise ConnectionError(f"Failed to connect to Odoo server: {self._redact(e)}")
-
-    def _without_password(self, text: Any) -> str:
-        """A raw login error without the password, should the server echo it."""
-        text = str(text)
-        return text.replace(self.password, "***") if self.password else text
+            raise ConnectionError(f"Failed to connect to Odoo server: {scrub(e)}")
 
     def _ensure_connected(self) -> None:
         """Ensure client is connected before operations."""
@@ -693,7 +665,7 @@ class OdooClient:
                 if odoo_error:
                     error_msg = f"{error_msg}: {odoo_error}"
 
-            raise ValueError(f"Odoo error: {error_msg}")
+            raise ValueError(f"Odoo error: {scrub(error_msg)}")
 
         return data.get("result")
 

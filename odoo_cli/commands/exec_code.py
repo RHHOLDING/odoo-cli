@@ -17,6 +17,7 @@ from pprint import pprint
 
 from odoo_cli.client import MAY_HAVE_RUN_ERRORS, request_was_sent
 from odoo_cli.models.context import CliContext
+from odoo_cli.redact import scrub
 from odoo_cli.utils.output import output_json, output_error
 
 # Exit codes: 0 success, 1 connection or script failure, 2 auth, 3 operation; 4 a request that may have run.
@@ -156,30 +157,13 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
     else:
         code_to_run = inline_code
 
-    # Get authenticated client
-    try:
-        client = ctx.client
-    except (Exception, KeyboardInterrupt) as e:
-        # A login whose answer never came was sent and may have been processed: the same exit 4 as any request.
-        if isinstance(e, KeyboardInterrupt) and not request_was_sent():
-            raise
-        may_have_run = isinstance(e, (KeyboardInterrupt, *MAY_HAVE_RUN_ERRORS))
-        if isinstance(e, KeyboardInterrupt):
-            e = INTERRUPTED_MESSAGE
-        if json_mode:
-            output_json({
-                "success": False,
-                "error": str(e),
-                "error_type": "may_have_run" if may_have_run else "connection",
-            })
-        else:
-            click.echo(f"Connection error: {e}")
-        sys.exit(EXIT_MAY_HAVE_RUN if may_have_run else 1)
-
-    # Everything from here on is one guarded region: a Ctrl-C after the login was sent is may_have_run, wherever it
-    # lands, the allocation of the capture buffers included.
+    # One guarded region from the sign-in on: a Ctrl-C after any request of this process was sent is may_have_run,
+    # wherever it lands (the sign-in, the buffers, the script), and no statement sits between the sign-in and the
+    # guard.
+    client = None
     stderr_capture = None
     try:
+        client = ctx.client  # signs in
         stdout_capture = io.StringIO()
         stderr_capture = io.StringIO()
         # Check for common Odoo server-side patterns that won't work via JSON-RPC
@@ -274,22 +258,31 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
         interrupted = isinstance(e, KeyboardInterrupt)
         if interrupted and not request_was_sent():
             raise
-        stderr_output = stderr_capture.getvalue() if stderr_capture is not None else ""
+        stderr_output = scrub(stderr_capture.getvalue()) if stderr_capture is not None else ""
         # A request that may have run is no ordinary script failure: its own type and exit code, so a caller
         # need not read the message to learn that the write may have happened.
         may_have_run = interrupted or isinstance(e, MAY_HAVE_RUN_ERRORS)
-        if interrupted:
-            e = INTERRUPTED_MESSAGE
+        message = INTERRUPTED_MESSAGE if interrupted else scrub(e)
 
-        if json_mode:
+        if client is None:
+            # The sign-in itself failed (a login whose answer never came was sent and may have been processed).
+            if json_mode:
+                output_json({
+                    "success": False,
+                    "error": message,
+                    "error_type": "may_have_run" if may_have_run else "connection",
+                })
+            else:
+                click.echo(f"Connection error: {message}")
+        elif json_mode:
             output_json({
                 "success": False,
-                "error": str(e),
+                "error": message,
                 "error_type": "may_have_run" if may_have_run else "execution",
                 "stderr": stderr_output if stderr_output else None,
             })
         else:
-            click.echo(f"Execution error: {e}", err=True)
+            click.echo(f"Execution error: {message}", err=True)
             if stderr_output:
                 click.echo(stderr_output, err=True)
         sys.exit(EXIT_MAY_HAVE_RUN if may_have_run else 1)
