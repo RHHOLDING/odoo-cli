@@ -6,6 +6,7 @@ whole-table scans are refused on production unless allowed.
 import datetime
 
 import pytest
+from types import SimpleNamespace
 import requests
 from urllib3.exceptions import ReadTimeoutError
 from click.testing import CliRunner
@@ -26,6 +27,7 @@ def _decode(body):
 
 class FakeResponse:
     status_code = 200
+    content = b""
 
     def json(self):
         return {"jsonrpc": "2.0", "id": 1, "result": []}
@@ -46,7 +48,7 @@ def make_client(db="demo", readonly=False, raises=None, monkeypatch=None):
             raise errors.pop(0)
         return FakeResponse()
 
-    client.session.send = post
+    client.session.get_adapter = lambda url: SimpleNamespace(send=post)
     if monkeypatch is not None:
         monkeypatch.setattr(client_module.time, "sleep", lambda _s: None)
     return client, calls

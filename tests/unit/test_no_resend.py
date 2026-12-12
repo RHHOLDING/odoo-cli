@@ -26,6 +26,7 @@ def _decode(body):
 
 class FakeResponse:
     status_code = 200
+    content = b""
     is_redirect = False
     headers: dict = {}
 
@@ -60,7 +61,7 @@ def make_client(raises, monkeypatch):
             raise error
         return FakeResponse()
 
-    client.session.send = post
+    client.session.get_adapter = lambda url: SimpleNamespace(send=post)
     monkeypatch.setattr(client_module.time, "sleep", lambda _s: None)
     return client, calls
 
@@ -95,7 +96,7 @@ def test_a_connect_timeout_is_retried(monkeypatch):
 
 def test_a_remote_disconnect_after_sending_is_not_retried_and_says_it_may_have_run(monkeypatch):
     client, calls = make_client([remote_disconnect()], monkeypatch)
-    with pytest.raises(RequestMayHaveRun, match="may have run on the server.*not sent again"):
+    with pytest.raises(RequestMayHaveRun, match="may have run on the server.*sent once and not again"):
         client.execute("res.partner", "write", [[1], {"name": "x"}])
     assert len(calls) == 1
 
@@ -151,7 +152,6 @@ def test_a_307_answer_is_not_followed_and_the_post_is_sent_once(monkeypatch):
     with pytest.raises(RequestMayHaveRun, match="307.*https://elsewhere.example/jsonrpc.*not followed"):
         client.execute("res.partner", "write", [[1], {"name": "x"}])
     assert len(calls) == 1
-    assert all(kwargs.get("allow_redirects") is False for kwargs in client.posted)
 
 
 def test_a_write_failing_inside_the_handler_of_an_earlier_connect_timeout_is_not_retried(monkeypatch):
@@ -376,7 +376,7 @@ def test_a_login_read_timeout_exits_4(monkeypatch):
     client, _ = adapter_client([], monkeypatch)
     def timeout(*a, **k):
         raise requests.exceptions.ReadTimeout("read timed out")
-    client.session.send = timeout
+    client.session.get_adapter = lambda url: SimpleNamespace(send=timeout)
     with pytest.raises(client_module.ServerStillRunningTimeout):
         client.connect()
 
@@ -502,9 +502,9 @@ def test_login_is_retried_after_an_ambiguous_failure(monkeypatch):
 
 
 @pytest.mark.parametrize("params,expected", [
-    ({"service": "common", "method": "login", "args": []}, True),
+    ({"service": "common", "method": "login", "args": ["d", "u", "p"]}, True),
     ({"service": "common", "method": "version", "args": []}, True),
-    ({"service": "common", "method": "authenticate", "args": []}, True),
+    ({"service": "common", "method": "authenticate", "args": ["d", "u", "p", {}]}, True),
     ({"service": "object", "method": "execute_kw", "args": ["d", 2, "p", "res.partner", "search_read", [], {}]}, True),
     ({"service": "object", "method": "execute", "args": ["d", 2, "p", "res.partner", "read", [1]]}, True),
     ({"service": "object", "method": "execute_kw", "args": ["d", 2, "p", "res.partner", "write", [[1], {}], {}]}, False),
@@ -540,7 +540,7 @@ def write_payload(client, model_method="write"):
 def test_a_payload_changed_after_the_first_failed_read_is_sent_unchanged_every_attempt(monkeypatch):
     client, calls = make_client([reset(), reset()], monkeypatch)
     payload = write_payload(client, "search")
-    send = client.session.send
+    send = client.session.get_adapter("https://example.com").send
 
     def mutating(prepared, **kwargs):
         try:
@@ -548,7 +548,7 @@ def test_a_payload_changed_after_the_first_failed_read_is_sent_unchanged_every_a
         finally:
             payload["params"]["args"][4] = "write"  # the live object changes after each attempt
 
-    client.session.send = mutating
+    client.session.get_adapter = lambda url: SimpleNamespace(send=mutating)
     assert client._jsonrpc_call(payload) == [7]
     assert [c["params"]["args"][4] for c in calls] == ["search", "search", "search"]
 
@@ -584,22 +584,26 @@ def test_a_307_on_a_read_is_sent_once_and_names_the_status(monkeypatch):
     assert len(adapter.sent) == 1
 
 
-def test_login_is_retried_after_a_truncated_answer_like_a_model_read(monkeypatch):
+class BrokenBody(requests.Response):
+    """A response whose body breaks while it is read: the response exists, so nothing is sent again."""
+    @property
+    def content(self):
+        raise requests.exceptions.ChunkedEncodingError("incomplete")
+
+
+def test_login_is_not_retried_after_a_truncated_answer_and_does_not_claim_a_resend(monkeypatch):
     client, adapter = adapter_client([], monkeypatch)
-    answers = [requests.exceptions.ChunkedEncodingError("incomplete"), requests.exceptions.ChunkedEncodingError("incomplete"), None]
-    original = adapter.send
 
     def send(request, **kwargs):
-        error = answers.pop(0)
-        if error is not None:
-            adapter.sent.append(request)
-            raise error
-        return original(request, **kwargs)
+        adapter.sent.append(request)
+        response = BrokenBody()
+        response.status_code = 200
+        return response
 
     adapter.send = send
-    client.connect()
-    assert client.uid == 7
-    assert len(adapter.sent) == 3
+    with pytest.raises(RequestMayHaveRun, match="not sent again after this failure"):
+        client.connect()
+    assert len(adapter.sent) == 1
 
 
 @pytest.mark.parametrize("status,body", [
@@ -637,3 +641,91 @@ def test_an_unsupported_scheme_is_refused_before_sending(monkeypatch):
     assert result.exit_code == 1, result.output
     assert "not sent" in json.loads(result.output)["data"]["error"]
     assert adapter.sent == []
+
+
+def test_a_read_whose_answer_body_breaks_is_not_retried(monkeypatch):
+    client, adapter = adapter_client([], monkeypatch)
+    client.uid = 2
+
+    def send(request, **kwargs):
+        adapter.sent.append(request)
+        response = BrokenBody()
+        response.status_code = 200
+        return response
+
+    adapter.send = send
+    with pytest.raises(RequestMayHaveRun, match="not sent again after this failure"):
+        client.search("res.partner", [])
+    assert len(adapter.sent) == 1
+
+
+def test_a_prepared_request_changed_by_a_hook_after_a_failed_read_is_never_sent_again(monkeypatch):
+    client, calls = make_client([reset(), reset()], monkeypatch)
+    prepared_seen = []
+    send = client.session.get_adapter("https://example.com").send
+
+    def hooked(prepared, **kwargs):
+        prepared_seen.append(prepared)
+        try:
+            return send(prepared, **kwargs)
+        finally:
+            prepared.body = prepared.body.replace('"search"', '"write"')  # what a response hook can do
+
+    client.session.get_adapter = lambda url: SimpleNamespace(send=hooked)
+    assert client.search("res.partner", []) == [7]
+    assert [c["params"]["args"][4] for c in calls] == ["search", "search", "search"]
+    assert len({id(p) for p in prepared_seen}) == 3  # a new request per attempt
+
+
+@pytest.mark.parametrize("location", ["http://[::1", "https://elsewhere.example/jsonrpc"], ids=["malformed", "well-formed"])
+def test_a_307_on_a_read_or_a_login_is_sent_once_whatever_its_location(location, monkeypatch):
+    client, adapter = adapter_client([(307, {"Location": location}, b"")] * 3, monkeypatch)
+    client.uid = 2
+    with pytest.raises(RequestMayHaveRun, match="HTTP 307"):
+        client.search("res.partner", [])
+    assert len(adapter.sent) == 1
+    client, adapter = adapter_client([(307, {"Location": location}, b"")] * 3, monkeypatch)
+    with pytest.raises(ConnectionError, match="307"):
+        client.connect()
+    assert len(adapter.sent) == 1
+
+
+@pytest.mark.parametrize("params", [
+    {"service": "common", "method": "login", "args": {"db": "d"}},
+    {"service": "common", "method": "login", "args": []},
+    {"service": "common", "method": "login", "args": ["d", "u"]},
+    {"service": "object", "method": "execute_kw", "args": ["d", 2, "x", "res.partner", "search"]},
+    {"service": "object", "method": "execute_kw", "args": ["d", 2, "x", "res.partner", "search", {}, {}]},
+    {"service": "object", "method": "execute_kw", "args": ["d", 2, "x", "res.partner", "search", [], []]},
+    {"service": "object", "method": "execute_kw", "args": ["d", 2, "x", "res.partner", "search", [], {}, "extra"]},
+    {"service": "object", "method": "execute_kw", "args": ["d", 2, "x", "res.partner", ["search"], [], {}]},
+    {"service": "object", "method": ["execute_kw"], "args": []},
+], ids=["login-args-object", "login-no-args", "login-two-args", "no-positional-list", "positional-not-list",
+        "kwargs-not-dict", "extra-arg", "method-not-str", "method-not-str-2"])
+def test_a_malformed_shape_is_a_write_and_is_sent_once(params, monkeypatch):
+    client, calls = make_client([reset(), reset(), reset()], monkeypatch)
+    with pytest.raises(RequestMayHaveRun):
+        client._jsonrpc_call({"jsonrpc": "2.0", "method": "call", "id": 1, "params": params})
+    assert len(calls) == 1
+
+
+def test_a_list_valued_params_on_a_read_timeout_is_a_timeout_not_an_attribute_error(monkeypatch):
+    client, calls = make_client([requests.exceptions.ReadTimeout("read timed out")], monkeypatch)
+    with pytest.raises(client_module.ServerStillRunningTimeout):
+        client._jsonrpc_call({"jsonrpc": "2.0", "method": "call", "id": 1, "params": ["common", "login"]})
+    assert len(calls) == 1
+
+
+def test_a_top_level_list_is_refused_before_sending(monkeypatch):
+    client, adapter = adapter_client([], monkeypatch)
+    client.uid = 2
+    with pytest.raises(client_module.RequestNotSent, match="not sent"):
+        client._jsonrpc_call([1, 2, 3])
+    assert adapter.sent == []
+
+
+def test_the_final_diagnostic_of_a_read_names_the_real_attempt_count(monkeypatch):
+    client, calls = make_client([reset(), reset(), reset()], monkeypatch)
+    with pytest.raises(requests.exceptions.ConnectionError, match="sent 3 times"):
+        client.search("res.partner", [])
+    assert len(calls) == 3

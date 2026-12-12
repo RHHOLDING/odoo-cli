@@ -6,6 +6,7 @@ and a named profile that does not exist stops the run instead of falling back.
 import json
 
 import pytest
+from types import SimpleNamespace
 from click.testing import CliRunner
 
 import odoo_cli.config as config_module
@@ -22,6 +23,7 @@ def _decode(body):
 
 class FakeResponse:
     status_code = 200
+    content = b""
 
     def json(self):
         return {"jsonrpc": "2.0", "id": 1, "result": []}
@@ -38,7 +40,7 @@ def readonly_client(readonly=True):
         calls.append(json["params"]["args"][4])
         return FakeResponse()
 
-    client.session.send = post
+    client.session.get_adapter = lambda url: SimpleNamespace(send=post)
     return client, calls
 
 
@@ -81,7 +83,7 @@ class TestReadonlyGuard:
                 "params": {"service": "db", "method": "drop", "args": ["master", "demo"]}}
         with pytest.raises(PermissionError, match="db.drop"):
             client._jsonrpc_call(drop)
-        client.session.send = lambda prepared, **kw: calls.append(_decode(prepared.body)["params"]["method"]) or FakeResponse()
+        client.session.get_adapter = lambda url: SimpleNamespace(send=lambda prepared, **kw: calls.append(_decode(prepared.body)["params"]["method"]) or FakeResponse())
         client._jsonrpc_call({**drop, "params": {"service": "db", "method": "list", "args": []}})
         assert calls == ["list"]
 

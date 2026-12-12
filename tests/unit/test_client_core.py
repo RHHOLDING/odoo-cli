@@ -84,7 +84,7 @@ class TestOdooClientInit:
         assert client.verify_ssl is False
 
 
-READ_PAYLOAD = Mock(body='{"params": {"service": "common", "method": "login", "args": []}}')  # a prepared request: the body decides
+READ_PAYLOAD = '{"params": {"service": "common", "method": "login", "args": ["d", "u", "p"]}}'  # the serialized body decides
 
 
 class TestRetryDecorator:
