@@ -46,14 +46,11 @@ def make_client(raises, monkeypatch):
     client = OdooClient(url="https://example.com", db="demo", username="u", password="x", timeout=5)
     client.uid = 2
     calls = []
-    posted = []
     errors = list(raises)
-    client.posted = posted
 
     def post(prepared, **kwargs):
         json = _decode(prepared.body)
         calls.append(json)
-        posted.append(kwargs)
         if errors:
             error = errors.pop(0)
             if isinstance(error, FakeResponse):
@@ -508,12 +505,6 @@ def test_a_walker_node_reached_below_and_beside_a_never_sent_marker_is_judged_pe
     error = requests.exceptions.ConnectionError(shared, MaxRetryError(None, "/jsonrpc", marker))  # and beside it: sent
     assert client_module._never_sent(error) is False
     assert any(node is shared and not beneath for node, beneath in client_module._explicit_chain(error))
-
-
-def write_payload(client, model_method="write"):
-    return {"jsonrpc": "2.0", "method": "call", "id": 1, "params": {
-        "service": "object", "method": "execute_kw",
-        "args": [client.db, 2, "x", "res.partner", model_method, [[1], {"name": "x"}], {}]}}
 
 
 class BrokenBody(requests.Response):
