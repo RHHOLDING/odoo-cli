@@ -36,8 +36,7 @@ the result before repeating it. Read retry comes back in 2.4 with its own design
   request reached the server, exit 4.
 - **Proxy and CA settings from the environment are ignored since 2.3.0** (`trust_env = False`): `HTTP_PROXY`, `HTTPS_PROXY`,
   `ALL_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and `~/.netrc` are no longer read. Checked: none is set on
-  either host that runs odoo-cli, and there is no CI. A host that needs a proxy or a private CA bundle must say so in the
-  profile (`verify_ssl`) or be reached directly; there is no new option.
+  either host that runs odoo-cli, and there is no CI. odoo-cli 2.3.0 has no proxy and no CA-bundle setting; a host that needs either is not supported by 2.3.0 (`verify_ssl` only switches certificate checking on or off). There is no new option.
 - **A redirect is never followed, on any request, and is `RequestMayHaveRun`** (login included; exit 4): JSON-RPC needs none, and
   following a 307/308 would send the body (a login's credentials, a write) again to another address. A malformed `Location`
   is the same error.
