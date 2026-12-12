@@ -289,6 +289,10 @@ RETRY_MODEL_METHODS = frozenset({
 })
 
 
+def _not_built(error: BaseException) -> 'RequestNotSent':
+    return RequestNotSent(f"Request not sent: it could not be built ({type(error).__name__}: {error})")
+
+
 def _sent_request(body: Any) -> Any:
     """The request as it goes on the wire: the serialized body parsed back, never the live Python object. A JSON object, or None."""
     try:
@@ -434,7 +438,7 @@ class OdooClient:
         try:
             return json.dumps(payload, allow_nan=False)
         except (ValueError, TypeError, RecursionError) as e:
-            raise RequestNotSent(f"Request not sent: it could not be built ({type(e).__name__}: {e})") from e
+            raise _not_built(e) from e
 
     def _build(self, body: str) -> 'requests.PreparedRequest':
         """A new prepared POST of the body, one per attempt: nothing prepared (or changed by a hook) is ever sent again. An unusable url or a scheme without an adapter fails here: RequestNotSent."""
@@ -444,7 +448,7 @@ class OdooClient:
             self.session.get_adapter(prepared.url)
             return prepared
         except (ValueError, TypeError, UnicodeError, requests.exceptions.RequestException) as e:
-            raise RequestNotSent(f"Request not sent: it could not be built ({type(e).__name__}: {e})") from e
+            raise _not_built(e) from e
 
     def _still_running(self, body: str) -> 'ServerStillRunningTimeout':
         request = _sent_request(body)
