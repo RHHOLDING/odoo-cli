@@ -943,3 +943,66 @@ def test_ctrl_c_before_any_send_is_the_ordinary_interrupt(monkeypatch):
     # click may turn the interrupt into Abort (exit 1) or let it through; either way it is not exit 4
     assert result.exit_code != 4 and "may_have_run" not in result.output, result.output
     assert calls == []
+
+
+@pytest.mark.parametrize("url", ["HTTPS://api_user:s3cretpw@example.com", "Http://api_user:s3cretpw@example.com", "hTtPs://tok@example.com/"])
+def test_a_url_with_userinfo_is_refused_whatever_the_case_of_its_scheme(url, monkeypatch):
+    sent = []
+    monkeypatch.setattr(requests.Session, "send", lambda self, *a, **k: sent.append(a))
+    with pytest.raises(client_module.RequestNotSent) as raised:
+        OdooClient(url=url, db="demo", username="u", password="x", profile="prod-a")
+    assert "s3cretpw" not in str(raised.value) and "api_user" not in str(raised.value) and "tok" not in str(raised.value)
+    assert sent == []
+
+
+@pytest.mark.parametrize("url", ["https://api_user:s3cretpw@[::1", "https://api_user:s3cretpw@exa mple.com:badport", "https://api_user:s3cretpw@℀.example", "https://api_user:s3cretpw@host\\@evil.example", "https://[::1:s3cretpw"])
+@pytest.mark.parametrize("flags", [["--json"], []])
+def test_a_malformed_url_with_a_password_leaves_no_part_of_it_in_any_output(url, flags, monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+    from odoo_cli.models.context import CliContext
+    from rich.console import Console
+
+    sent = []
+    monkeypatch.setattr(requests.Session, "send", lambda self, *a, **k: sent.append(a))
+    ctx = CliContext(config={"url": url, "db": "d", "username": "u", "password": "p", "_profile": "prod-a"},
+                     json_mode=bool(flags), console=Console())
+    result = CliRunner().invoke(exec_code, [*flags, "-c", "print(1)"], obj=ctx)
+    everything = result.output + result.stderr + repr(result.exception)
+    assert result.exit_code == 1, everything
+    assert "s3cretpw" not in everything and "api_user" not in everything
+    assert sent == []
+
+
+def test_ctrl_c_after_the_login_while_the_script_is_validated_is_may_have_run_exit_4(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands import exec_code as exec_module
+
+    client, calls = make_client([], monkeypatch)
+    client_module._request_handed_to_transport = True  # the login was sent
+
+    def interrupted(code):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(exec_module, "_detect_env_usage", interrupted)
+    result = CliRunner().invoke(exec_module.exec_code, ["--json", "-c", "print(1)"], obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 4, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "may_have_run"
+
+
+def test_ctrl_c_while_the_script_is_validated_before_any_send_is_the_ordinary_interrupt(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands import exec_code as exec_module
+
+    client, calls = make_client([], monkeypatch)
+    monkeypatch.setattr(exec_module, "_detect_env_usage", lambda code: (_ for _ in ()).throw(KeyboardInterrupt()))
+    result = CliRunner().invoke(exec_module.exec_code, ["--json", "-c", "print(1)"], obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code != 4 and "may_have_run" not in result.output, result.output
+
+
+def test_agent_info_exit_3_does_not_claim_answered_odoo_errors():
+    from click.testing import CliRunner
+    from odoo_cli.commands.agent_info import agent_info
+
+    result = CliRunner().invoke(agent_info, ["--json"], obj=SimpleNamespace(client=SimpleNamespace(uid=None), config={}, json_mode=True))
+    assert "Odoo error" not in json.loads(result.output)["error_handling"]["exit_codes"]["3"]

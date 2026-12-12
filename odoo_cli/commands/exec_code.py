@@ -176,52 +176,52 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
             click.echo(f"Connection error: {e}")
         sys.exit(EXIT_MAY_HAVE_RUN if may_have_run else 1)
 
-    # Check for common Odoo server-side patterns that won't work via JSON-RPC
-    has_env_usage, env_patterns = _detect_env_usage(code_to_run)
-    if has_env_usage:
-        error_msg = (
-            "'env' is not available in odoo-cli. "
-            "This tool uses JSON-RPC, not server-side Python. Use 'client' instead."
-        )
-        if json_mode:
-            output_json({
-                "success": False,
-                "error": error_msg,
-                "error_type": "env_not_available",
-                "detected_patterns": env_patterns,
-                "hint": "Replace env.* calls with equivalent client.* methods. "
-                        "Available: client.search(), client.read(), client.search_read(), "
-                        "client.create(), client.write(), client.unlink(), client.execute()",
-                "documentation": "Run: odoo-cli exec --help",
-            })
-        else:
-            click.echo(f"Error: {error_msg}", err=True)
-            click.echo("\nDetected patterns and replacements:", err=True)
-            for p in env_patterns:
-                click.echo(f"  {p['pattern']}  →  {p['replacement']}", err=True)
-            click.echo("\nAvailable client methods:", err=True)
-            click.echo("  client.search(), client.read(), client.search_read()", err=True)
-            click.echo("  client.create(), client.write(), client.unlink()", err=True)
-            click.echo("  client.execute(), client.search_count()", err=True)
-        sys.exit(3)  # Operation error
-
-    # Setup execution namespace
-    namespace = {
-        'client': client,
-        'json': json_lib,
-        'pprint': pprint,
-        'datetime': datetime,
-        'date': date,
-        'timedelta': timedelta,
-        'result': None,  # User can set this for structured output
-    }
-
-    # Capture stdout/stderr
     stdout_capture = io.StringIO()
     stderr_capture = io.StringIO()
 
-    # Execute the code
+    # Everything from here on is one guarded region: a Ctrl-C after the login was sent is may_have_run, wherever it lands.
     try:
+        # Check for common Odoo server-side patterns that won't work via JSON-RPC
+        has_env_usage, env_patterns = _detect_env_usage(code_to_run)
+        if has_env_usage:
+            error_msg = (
+                "'env' is not available in odoo-cli. "
+                "This tool uses JSON-RPC, not server-side Python. Use 'client' instead."
+            )
+            if json_mode:
+                output_json({
+                    "success": False,
+                    "error": error_msg,
+                    "error_type": "env_not_available",
+                    "detected_patterns": env_patterns,
+                    "hint": "Replace env.* calls with equivalent client.* methods. "
+                            "Available: client.search(), client.read(), client.search_read(), "
+                            "client.create(), client.write(), client.unlink(), client.execute()",
+                    "documentation": "Run: odoo-cli exec --help",
+                })
+            else:
+                click.echo(f"Error: {error_msg}", err=True)
+                click.echo("\nDetected patterns and replacements:", err=True)
+                for p in env_patterns:
+                    click.echo(f"  {p['pattern']}  →  {p['replacement']}", err=True)
+                click.echo("\nAvailable client methods:", err=True)
+                click.echo("  client.search(), client.read(), client.search_read()", err=True)
+                click.echo("  client.create(), client.write(), client.unlink()", err=True)
+                click.echo("  client.execute(), client.search_count()", err=True)
+            sys.exit(3)  # Operation error
+
+        # Setup execution namespace
+        namespace = {
+            'client': client,
+            'json': json_lib,
+            'pprint': pprint,
+            'datetime': datetime,
+            'date': date,
+            'timedelta': timedelta,
+            'result': None,  # User can set this for structured output
+        }
+
+        # Execute the code
         with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
             exec(code_to_run, namespace)
 

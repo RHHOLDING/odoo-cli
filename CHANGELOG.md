@@ -42,17 +42,18 @@ the result before repeating it. Read retry comes back in 2.4 with its own design
   instead of returning it. A body that ends before the `Content-Length` it declared is refused (urllib3 1.26 does not enforce
   the length unless asked to; urllib3 2 does).
 - **A URL with userinfo (`https://user:password@host`) is refused (exit 1, `RequestNotSent`) before anything is sent.** The
-  message names the profile and never prints the URL. Move the credentials into the profile's username and password.
+  check is on the plain string, whatever the case of the scheme (`HTTPS://`), and refuses an `@` anywhere in the URL; a URL the
+  parser rejects gets a fixed message without the URL. The message names the profile and never prints the URL. Move the credentials into the profile's username and password.
   Raw Odoo error messages stay in the output: they are the error the user needs, and with userinfo URLs refused they carry no
   credential.
 - **A Ctrl-C after any request of the process was sent is `may_have_run` (exit 4) in `exec`**, the login and the decoding
-  of an answer included; before the first send it is the ordinary interrupt. The rule is "a send happened in this process"
+  of an answer and the validation of the script included (one guarded region after the login); before the first send it is the ordinary interrupt. The rule is "a send happened in this process"
   (`request_was_sent()`), not a flag set per call, so a Ctrl-C caught by the script and a later one are both covered.
   `connect()` keeps `RequestNotSent` and `RequestMayHaveRun` as raised (it no longer turns `RequestNotSent` into a plain
   `ConnectionError`), so `exec --json` shows the right `error_type` and exit code for the login too.
 - **The timeout check** refuses non-finite values, values above what a socket takes (`threading.TIMEOUT_MAX`) and huge integers
   (no `OverflowError`) before sending (exit 1). `agent-info` lists exit 4 and states that exit 1 also covers answered Odoo
-  errors and rejected logins, and exit 2 only an unknown profile.
+  errors and rejected logins, exit 2 only an unknown profile, and exit 3 no longer lists answered Odoo errors.
 - **A redirect is never followed, on any request, and is `RequestMayHaveRun`** (login included; exit 4): JSON-RPC needs none, and
   following a 307/308 would send the body (a login's credentials, a write) again to another address. A malformed `Location`
   is the same error.

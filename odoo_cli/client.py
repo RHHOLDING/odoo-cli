@@ -359,20 +359,26 @@ class OdooClient:
             profile: Name of the profile the settings came from, for error messages only
         """
         # Ensure URL has a protocol
-        if not re.match(r"^https?://", url):
+        if not re.match(r"^https?://", url, re.IGNORECASE):
             url = f"https://{url}"
 
         # Remove trailing slash from URL if present
         url = url.rstrip("/")
 
-        # A url with user:password@ would put a credential into every message that repeats the url: refused
-        # before anything is sent, and the message never prints it.
-        parsed_url = urllib.parse.urlparse(url)
-        if '@' in parsed_url.netloc:
+        # A url with user:password@ would put a credential into every message that repeats the url: refused before
+        # anything is sent, on the plain string (no parser that could disagree with requests about where the
+        # authority ends, or echo the url in its own error), and the message never prints the url. No base url
+        # has an '@' anywhere, so any is refused.
+        where = profile or 'this connection'
+        if '@' in url:
             raise RequestNotSent(
-                f"Request not sent: the Odoo URL of {profile or 'this connection'} carries credentials "
+                f"Request not sent: the Odoo URL of {where} carries credentials "
                 f"(user:password@host). Remove them from the URL and set the profile's username and password instead."
             )
+        try:
+            parsed_url = urllib.parse.urlparse(url)
+        except ValueError:  # the parser's message may repeat the url
+            raise RequestNotSent(f"Request not sent: the Odoo URL of {where} is not a valid URL.") from None
 
         self.url = url
         self.db = db
