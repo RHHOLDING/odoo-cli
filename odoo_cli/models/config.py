@@ -5,6 +5,8 @@ Configuration model for Odoo connection
 from dataclasses import dataclass
 from typing import Optional
 
+from odoo_cli.redact import display_url
+
 
 @dataclass
 class OdooConfig:
@@ -23,7 +25,7 @@ class OdooConfig:
             raise ValueError("Incomplete configuration: URL, database, username, and password are required")
 
         if not self.url.startswith(('http://', 'https://')):
-            raise ValueError(f"Invalid URL format: {self.url}. Must start with http:// or https://")
+            raise ValueError(f"Invalid URL format: {display_url(self.url)}. Must start with http:// or https://")
 
         if self.timeout <= 0:
             raise ValueError(f"Invalid timeout: {self.timeout}. Must be positive")

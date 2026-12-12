@@ -139,7 +139,7 @@ def show_profile(ctx: Optional[CliContext], profile_name: str, json_mode: bool):
     if json_mode:
         output_json({
             "success": True,
-            "profile": {**profile.to_dict(mask_password=True), "url": display_url(profile.url)},
+            "profile": profile.to_dict(mask_password=True),
         })
     else:
         click.echo(f"Profile: {profile_name}")

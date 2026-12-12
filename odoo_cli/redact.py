@@ -6,8 +6,12 @@ userinfo, query or fragment. ``scrub`` is the single filter every message that l
 or urllib3 may print, its secret parts (userinfo, query, fragment) and the password.
 """
 
+import functools
 import re
 import urllib.parse
+
+import requests
+import requests.utils
 from typing import Any, List, Optional, Set, Tuple
 
 INVALID_URL = "<invalid url>"
@@ -30,16 +34,16 @@ def display_url(url: Any) -> str:
         return INVALID_URL
 
 
-def _spellings(value: str) -> Set[str]:
+@functools.lru_cache(maxsize=None)
+def _spellings(value: str) -> frozenset:
     """A value as configured, percent-decoded, and re-encoded the ways requests and urllib3 print it."""
     out = {value, urllib.parse.unquote(value), urllib.parse.unquote_plus(value), urllib.parse.quote(value, safe=""),
            urllib.parse.quote(value, safe="/:@=&")}
     try:
-        import requests.utils
         out.add(requests.utils.requote_uri(value))
     except Exception:
         pass
-    return {s for s in out if s}
+    return frozenset(s for s in out if s)
 
 
 def _secret_parts(url: str) -> Tuple[str, str, str]:
@@ -53,18 +57,20 @@ def _secret_parts(url: str) -> Tuple[str, str, str]:
 
 def register(url: Optional[str], password: Optional[str]) -> None:
     """Remember a configured address and password for ``scrub``."""
-    if isinstance(url, str) and url.strip() or isinstance(password, str) and password:
-        _registered.add((url.strip() if isinstance(url, str) else "", password if isinstance(password, str) else ""))
+    url = url.strip() if isinstance(url, str) else ""
+    password = password if isinstance(password, str) else ""
+    if url or password:
+        _registered.add((url, password))
 
 
-def _variants(url: str) -> List[str]:
+@functools.lru_cache(maxsize=None)
+def _variants(url: str) -> Tuple[str, ...]:
     url = url.strip()
     found: Set[str] = set()
     for base in {url, url.rstrip("/")}:
         found |= _spellings(base)
         for suffix in ("", "/jsonrpc"):
             try:
-                import requests
                 found.add(requests.Request("POST", base + suffix).prepare().url)
             except Exception:
                 pass
@@ -79,12 +85,11 @@ def _variants(url: str) -> List[str]:
         if len(piece) >= 4:
             secrets |= _spellings(piece)
     try:
-        import requests
         prepared = urllib.parse.urlsplit(requests.Request("POST", url.rstrip("/") + "/jsonrpc").prepare().url)
         secrets |= {s for s in (prepared.query, prepared.fragment) if s}
     except Exception:
         pass
-    return sorted(found | secrets, key=len, reverse=True)
+    return tuple(sorted(found | secrets, key=len, reverse=True))
 
 
 def _hide_password(text: str, password: str) -> str:
@@ -101,12 +106,17 @@ def scrub(text: Any, url: Optional[str] = None, password: Optional[str] = None) 
 
     Applies to the pairs registered by this process plus an explicit ``url``/``password``."""
     text = str(text)
+    if not text:
+        return text
     pairs = set(_registered)
     if url or password:
         pairs.add((url or "", password or ""))
     # longest first across every registered pair, so a short secret never cuts a longer one in pieces
-    forms = {form: (display_url(configured) if "://" in form else "<redacted>")
-             for configured, _ in pairs if configured for form in _variants(configured)}
+    forms = {}
+    for configured, _ in pairs:
+        if configured:
+            shown = display_url(configured)
+            forms.update({form: (shown if "://" in form else "<redacted>") for form in _variants(configured)})
     for form in sorted(forms, key=len, reverse=True):
         text = text.replace(form, forms[form])
     for password_ in sorted({p for _, p in pairs if p}, key=len, reverse=True):
@@ -116,6 +126,5 @@ def scrub(text: Any, url: Optional[str] = None, password: Optional[str] = None) 
 
 
 def _scrub_found(found: str) -> str:
-    trail = re.search(r"[.,;:]+$", found)
-    core = found[:trail.start()] if trail else found
-    return display_url(core) + (trail.group(0) if trail else "")
+    core = found.rstrip(".,;:")
+    return display_url(core) + found[len(core):]
