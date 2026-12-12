@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-12
+
+**Behaviour change: a URL with an `@` only in its path or query is no longer refused; a URL requests cannot prepare (a bad port, no host) is refused at construction.** Userinfo (`@` in the authority) stays refused.
+
+### Fixed
+- **A URL's query, fragment and userinfo never reach a message.** A bad port (or any URL requests cannot prepare) is refused when the client is built (`RequestNotSent`, exit 1) with a fixed message; before, requests' own error repeated the whole URL, query included. Every build and transport error text now has the client URL's userinfo, query and fragment taken out.
+- **A redirect error prints the `Location` without userinfo, query and fragment** (`redact_url`), and `agent-info` shows the configured URL the same way.
+- **A Ctrl-C while `exec` allocates its capture buffers after the login is `may_have_run` (exit 4)**, like anywhere else in the guarded region; the allocation moved inside it.
+- **A raw login error no longer echoes the password**: the server's message has the password replaced by `***`.
+
 ## [2.3.0] - 2026-12-12
 
 **Behaviour change: no automatic retry. Every call is sent once, reads and login included.** 2.2.0 sent a request again

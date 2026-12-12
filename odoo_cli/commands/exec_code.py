@@ -176,11 +176,12 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
             click.echo(f"Connection error: {e}")
         sys.exit(EXIT_MAY_HAVE_RUN if may_have_run else 1)
 
-    stdout_capture = io.StringIO()
-    stderr_capture = io.StringIO()
-
-    # Everything from here on is one guarded region: a Ctrl-C after the login was sent is may_have_run, wherever it lands.
+    # Everything from here on is one guarded region: a Ctrl-C after the login was sent is may_have_run, wherever it
+    # lands, the allocation of the capture buffers included.
+    stderr_capture = None
     try:
+        stdout_capture = io.StringIO()
+        stderr_capture = io.StringIO()
         # Check for common Odoo server-side patterns that won't work via JSON-RPC
         has_env_usage, env_patterns = _detect_env_usage(code_to_run)
         if has_env_usage:
@@ -273,7 +274,7 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
         interrupted = isinstance(e, KeyboardInterrupt)
         if interrupted and not request_was_sent():
             raise
-        stderr_output = stderr_capture.getvalue()
+        stderr_output = stderr_capture.getvalue() if stderr_capture else ""
         # A request that may have run is no ordinary script failure: its own type and exit code, so a caller
         # need not read the message to learn that the write may have happened.
         may_have_run = interrupted or isinstance(e, MAY_HAVE_RUN_ERRORS)

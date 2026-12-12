@@ -12,6 +12,8 @@ Provides everything an LLM needs to start working with Odoo:
 import json as json_lib
 import click
 
+from odoo_cli.client import redact_url
+
 
 @click.command('agent-info')
 @click.option('--json', 'output_json', is_flag=True, default=None, help='Output pure JSON (always enabled)')
@@ -74,7 +76,7 @@ def agent_info(ctx, output_json: bool):
         "connection": {
             "status": connection_status,
             "server_version": server_version,
-            "url": client.url if hasattr(client, 'url') else None,
+            "url": redact_url(client.url) if hasattr(client, 'url') else None,
             "database": client.db if hasattr(client, 'db') else None,
             "user_id": user_id,
         },
