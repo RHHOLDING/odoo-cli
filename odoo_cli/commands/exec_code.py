@@ -210,8 +210,8 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
         with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
             exec(code_to_run, namespace)
 
-        stdout_output = scrub(stdout_capture.getvalue())
-        stderr_output = scrub(stderr_capture.getvalue())
+        stdout_output = stdout_capture.getvalue()
+        stderr_output = stderr_capture.getvalue()
 
         # Get result (either from 'result' variable or stdout)
         exec_result = namespace.get('result')
@@ -258,7 +258,7 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
         interrupted = isinstance(e, KeyboardInterrupt)
         if interrupted and not request_was_sent():
             raise
-        stderr_output = scrub(stderr_capture.getvalue()) if stderr_capture is not None else ""
+        stderr_output = stderr_capture.getvalue() if stderr_capture is not None else ""
         # A request that may have run is no ordinary script failure: its own type and exit code, so a caller
         # need not read the message to learn that the write may have happened.
         may_have_run = interrupted or isinstance(e, MAY_HAVE_RUN_ERRORS)

@@ -134,7 +134,8 @@ def exec_json(client, code="client.execute('res.partner', 'write', [[1], {'name'
     from odoo_cli.commands.exec_code import exec_code
 
     result = CliRunner().invoke(exec_code, ["--json", "-c", code], obj=SimpleNamespace(client=client, json_mode=True))
-    return result, (json.loads(result.output)["data"] if result.exit_code != 0 or result.output.lstrip().startswith("{") else None)
+    body = result.output[result.output.index("{"):] if "{" in result.output else ""
+    return result, (json.loads(body)["data"] if body else None)
 
 
 @pytest.mark.parametrize("location, target", [
@@ -148,14 +149,15 @@ def exec_json(client, code="client.execute('res.partner', 'write', [[1], {'name'
     (f"ftp://user:pw{SECRET}@elsewhere.example/?token={SECRET}", "ftp://elsewhere.example/"),
 ])
 def test_a_real_redirect_is_exit_4_one_send_a_useful_target_and_no_userinfo_or_query(location, target, serve):
-    server = serve(307, {"Location": location})
+    other = serve(200)
+    server = serve(307, {"Location": location.replace("elsewhere.example", f"127.0.0.1:{other.port}")})
     client = client_for(f"http://127.0.0.1:{server.port}")
     result, data = exec_json(client)
     assert result.exit_code == 4, result.output
-    assert data["error_type"] == "may_have_run" and server.hits == 1
+    assert data["error_type"] == "may_have_run" and server.hits == 1 and other.hits == 0
     assert SECRET not in result.output and f"pw{SECRET}" not in result.output
     if target:
-        assert target in data["error"]
+        assert target.replace("elsewhere.example", f"127.0.0.1:{other.port}") in data["error"]
 
 
 def test_a_bare_user_password_at_host_in_a_requests_error_is_scrubbed_exit_4_one_send():
@@ -190,11 +192,80 @@ def test_scrub_never_raises_and_returns_a_fixed_text_when_it_fails(monkeypatch):
     assert display_url("https://h/x") == INVALID_URL
 
 
-def test_exec_passes_what_the_script_prints_through_scrub():
-    client = client_for(f"https://example.com/odoo?token={SECRET}", password="pw-secret1")
-    result, data = exec_json(client, "print(client.url); print(client.password); import sys; print(client.password, file=sys.stderr)")
-    assert result.exit_code == 0, result.output
-    assert SECRET not in result.output and "pw-secret1" not in result.output and "https://example.com/odoo" in result.output
+SCRIPT_JSON = '{"t": true, "f": false, "n": null, "s": "contains pw-secret1 and https://example.com/odoo?token=SECRETQ9 and t"}'
+
+
+@pytest.mark.parametrize("password", ["t", "pw-secret1", "e", "u"])
+def test_exec_returns_and_prints_what_the_script_does_byte_for_byte_in_json_and_plain_mode(password):
+    from odoo_cli.commands.exec_code import exec_code
+
+    client = client_for(f"https://example.com/odoo?token={SECRET}", password=password)
+    expected = json.loads(SCRIPT_JSON)
+    # JSON mode: the printed JSON becomes the result, a returned dict stays as it is, printed text stays as printed
+    result, data = exec_json(client, f"print({SCRIPT_JSON!r})")
+    assert result.exit_code == 0 and data["result"] == expected and "output" not in data, result.output
+    result, data = exec_json(client, f"result = {expected!r}; print(client.password, client.url)")
+    assert data["result"] == expected and data["output"] == f"{password} {client.url}", result.output
+    # plain mode
+    plain = CliRunner().invoke(exec_code, ["-c", f"print({SCRIPT_JSON!r})"], obj=SimpleNamespace(client=client, json_mode=False))
+    assert plain.output == SCRIPT_JSON + "\n"
+    plain = CliRunner().invoke(exec_code, ["-c", f"result = {expected!r}"], obj=SimpleNamespace(client=client, json_mode=False))
+    assert json.loads(plain.output.replace("'", '"').replace("True", "true").replace("False", "false").replace("None", "null")) == expected
+
+
+def test_agent_info_states_the_masking_boundary():
+    from odoo_cli.commands.agent_info import agent_info
+
+    result = CliRunner().invoke(agent_info, ["--json"], obj=SimpleNamespace(client=client_for("https://example.com"), config={}, json_mode=True))
+    payload = json.loads(result.output[result.output.index("{"):])
+    boundary = (payload.get("data") or payload)["error_handling"]["secret_masking"]
+    assert "exec does not mask or rewrite what your script prints or returns" in boundary
+    assert "exec does not mask or rewrite what your script prints or returns" in open("README.md").read()
+
+
+def test_the_query_is_masked_per_parameter_value_so_a_reordered_or_shortened_echo_is_still_masked():
+    url = f"https://example.com/odoo?a=first&token=%53ECRETQ9&b=second"
+    for echo in (f"b=second&token={SECRET}&a=first", f"token={SECRET}", f"x=1&token={SECRET}", "/odoo?b=second&token=%53ECRETQ9",
+                 "token=%53ecretq9".replace("ecretq9", "ECRETQ9")):
+        assert SECRET not in scrub(f"server said {echo}", url=url), echo
+        assert "%53ECRETQ9" not in scrub(f"server said {echo}", url=url), echo
+
+
+def test_percent_escapes_match_case_insensitively():
+    for echo in ("pa%2fss", "pa%2Fss"):
+        assert scrub(f"got {echo} here", password="pa/ss") == "got *** here"
+    url = "https://h.example/odoo?t=a%2Fb%2Fc"
+    for echo in ("t=a%2fb%2fc", "t=a%2Fb%2fC".replace("C", "c")):
+        assert "b%2" not in scrub(f"echo {echo}", url=url), echo
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Invalid URL 'o'brien:pw@host.example/p'", "Invalid URL '***@host.example/p'"),
+    ("https://us!er:p$w(x)@host.example/p", "https://***@host.example/p"),
+    ("Invalid URL 'user:pw%2Fx@host.example'", "Invalid URL '***@host.example'"),
+    ("/team:billing@v2", "/team:billing@v2"),
+    ("path /a/b/team:billing@v2 ok", "path /a/b/team:billing@v2 ok"),
+    ("next@v2", "next@v2"),
+])
+def test_the_generic_userinfo_rule_takes_every_rfc_3986_userinfo_character_and_only_an_authority(text, expected):
+    assert scrub(text) == expected
+
+
+def test_a_received_location_is_a_url_reference_so_relative_targets_stay_relative():
+    assert display_url("next@v2", host_first=False) == "next@v2"
+    assert display_url("/team:billing@v2?t=1", host_first=False) == "/team:billing@v2"
+    assert display_url("//u:p@h.example/p", host_first=False) == "//h.example/p"
+    assert display_url("next@v2") == "v2"  # a configured address is host-first
+
+
+@pytest.mark.parametrize("location, shown", [("next@v2", "next@v2"), ("/team:billing@v2?token=" + SECRET, "/team:billing@v2")])
+def test_a_real_relative_redirect_keeps_its_path_and_reaches_no_other_destination(location, shown, serve):
+    server = serve(307, {"Location": location})
+    other = serve(200)
+    client = client_for(f"http://127.0.0.1:{server.port}")
+    result, data = exec_json(client)
+    assert result.exit_code == 4 and server.hits == 1 and other.hits == 0, result.output
+    assert shown in data["error"] and SECRET not in result.output
 
 
 def test_a_schemeless_profile_address_shows_no_userinfo_and_keeps_its_host_and_port(tmp_path, monkeypatch):

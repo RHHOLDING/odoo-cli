@@ -508,7 +508,7 @@ class OdooClient:
         status = getattr(response, 'status_code', None)
         if isinstance(status, int) and 300 <= status < 400:
             # JSON-RPC never needs a redirect, and following one would send the POST again to another address.
-            location = display_url(response.headers.get('Location'))
+            location = display_url(response.headers.get('Location'), host_first=False)
             raise RequestMayHaveRun(
                 f"{self.hostname} answered HTTP {status} with Location "
                 f"{location!r}. The redirect was not followed and the request was not "

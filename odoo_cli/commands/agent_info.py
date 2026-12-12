@@ -266,6 +266,7 @@ def agent_info(ctx, output_json: bool):
 
         # Error handling
         "error_handling": {
+            "secret_masking": "odoo-cli masks the active profile's secrets in the text it produces itself (errors, diagnostics, agent-info, profile display, relayed server and requests errors); exec does not mask or rewrite what your script prints or returns.",
             "exit_codes": {
                 "0": "Success",
                 "1": "Script or connection failure, an answered Odoo error, a rejected login, or a request that provably never left the machine (error_type execution/connection). A failing call that was not sent did not run, but writes the script made before it stand: check before rerunning a script",
