@@ -273,8 +273,8 @@ def test_a_schemeless_profile_address_shows_no_userinfo_and_keeps_its_host_and_p
     from odoo_cli.models.profile import ProfileManager
 
     path = tmp_path / "config.yaml"
-    path.write_text("profiles:\n  a:\n    url: \"user:pw%s@odoo.example/path?t=1\"\n    db: d\n    username: u\n    password: x\n"
-                    "  b:\n    url: \"odoo.example:8069/path\"\n    db: d\n    username: u\n    password: x\n" % SECRET)
+    path.write_text("profiles:\n  a:\n    url: \"user:pw%s@odoo.example/path?t=1\"\n    db: d\n    username: u\n    password: pw-secret1\n"
+                    "  b:\n    url: \"odoo.example:8069/path\"\n    db: d\n    username: u\n    password: pw-secret1\n" % SECRET)
     monkeypatch.setattr(profiles_module, "ProfileManager", lambda *a, **k: ProfileManager(config_path=path))
     result = CliRunner().invoke(profiles_module.profiles, ["list"], obj=None)
     assert f"pw{SECRET}" not in result.output and "user:" not in result.output
@@ -439,7 +439,7 @@ def test_ctrl_c_before_any_send_in_the_sign_in_is_the_ordinary_interrupt(monkeyp
 
 def test_the_bad_port_message_names_the_address_without_its_query():
     with pytest.raises(RequestNotSent) as raised:
-        OdooClient(url=f"https://example.com:99999/odoo?t={SECRET}", db="d", username="u", password="p", profile="prod-a")
+        OdooClient(url=f"https://example.com:99999/odoo?t={SECRET}", db="d", username="u", password="pw-secret1", profile="prod-a")
     assert "https://example.com:99999/odoo" in str(raised.value) and SECRET not in str(raised.value)
 
 
@@ -448,3 +448,70 @@ def test_a_bare_scheme_is_the_ordinary_invalid_url_error_not_an_index_error(url)
     with pytest.raises(RequestNotSent) as raised:
         OdooClient(url=url, db="d", username="u", password="p")
     assert "not a valid URL" in str(raised.value)
+
+
+# --- r4 ---------------------------------------------------------------------------------------------------------------
+
+def test_the_success_summary_carries_no_script_content_and_the_output_is_unchanged():
+    client = client_for("https://example.com/odoo", password="pw-secret1")
+    result, data = exec_json(client, "print(client.password)")
+    assert data["output"] == "pw-secret1"
+    summary = result.output.splitlines()[0]
+    assert summary == "✓ text, 10 chars" and "pw-secret1" not in summary
+    result, data = exec_json(client, "result = {'secret': client.password, 'n': 1}")
+    assert data["result"] == {"secret": "pw-secret1", "n": 1}
+    assert result.output.splitlines()[0] == "✓ dict with 2 keys"
+
+
+def test_a_failing_script_keeps_its_stdout_and_stderr_unchanged():
+    client = client_for("https://example.com/odoo")
+    result, data = exec_json(client, "import sys; sys.stderr.write(' e1 '); print(' out '); raise RuntimeError('boom')")
+    assert result.exit_code == 1 and data["stdout"] == " out \n" and data["stderr"] == " e1 "
+
+
+@pytest.mark.parametrize("echo", ["token=abc", "a=1&token=abc", "b=2&a=1&token=abc&z=9"])
+def test_a_short_query_value_is_masked_after_its_name_whichever_other_parameters_are_present(echo):
+    out = scrub(f"server said {echo}", url="https://h.example/odoo?a=1&token=abc&b=2")
+    assert "abc" not in out and "token=<redacted>" in out
+
+
+@pytest.mark.parametrize("echo", ["some%20value", "some+value", "some%2Bvalue", "some%2bvalue", "some value"])
+def test_a_query_value_is_masked_in_every_spelling_of_plus_and_space(echo):
+    for configured in ("some+value", "some%20value", "some value"):
+        out = scrub(f"got name=e&token={echo}&x=1", url=f"https://h.example/odoo?x=1&token={configured}")
+        assert "some" not in out and "value" not in out, (configured, echo, out)
+
+
+def test_the_displayed_address_is_scrubbed_of_a_secret_in_its_path(tmp_path, monkeypatch):
+    from odoo_cli.commands import profiles as profiles_module
+    from odoo_cli.commands.agent_info import agent_info
+    from odoo_cli.models.profile import ProfileManager
+
+    url = f"https://svc:pw9@host.example/{SECRET}/pw-secret1/odoo?token={SECRET}"
+    client = client_for(f"https://host.example/{SECRET}/pw-secret1/odoo?token={SECRET}", password="pw-secret1")
+    result = CliRunner().invoke(agent_info, ["--json"], obj=SimpleNamespace(client=client, config={}, json_mode=True))
+    assert SECRET not in result.output and "pw-secret1" not in result.output and "host.example" in result.output, result.output
+    path = tmp_path / "config.yaml"
+    path.write_text(f"profiles:\n  p:\n    url: \"{url}\"\n    db: d\n    username: u\n    password: pw-secret1\n    default: true\n")
+    monkeypatch.setattr(profiles_module, "ProfileManager", lambda *a, **k: ProfileManager(config_path=path))
+    for args in (["list"], ["show", "p"], ["show", "p", "--json"], ["list", "--json"]):
+        out = CliRunner().invoke(profiles_module.profiles, args, obj=None).output
+        assert SECRET not in out and "pw-secret1" not in out and "host.example" in out, (args, out)
+
+
+def test_a_click_usage_error_is_scrubbed_of_the_configured_password(monkeypatch, capsys):
+    code, output = run_main(monkeypatch, capsys, [
+        "--url", "https://host.example", "--db", "d", "--username", "u", "--password", "pw-secret1",
+        "agent-info", "--bogus-pw-secret1"])
+    assert code == 2 and "No such option" in output and "pw-secret1" not in output and "***" in output, output
+
+
+def test_a_userinfo_rule_leaves_a_double_slash_inside_a_path_alone_and_masks_an_authority():
+    assert scrub("/a//team:billing@v2") == "/a//team:billing@v2"
+    assert scrub("//u:p@h.example/p") == "//***@h.example/p"
+    assert scrub("see https://u:p@h.example/p") == "see https://***@h.example/p"
+
+
+def test_a_received_reference_with_a_scheme_keeps_it():
+    assert display_url("urn:example:reference", host_first=False) == "urn:example:reference"
+    assert display_url("mailto:someone@example.com?subject=x", host_first=False) == "mailto:someone@example.com"

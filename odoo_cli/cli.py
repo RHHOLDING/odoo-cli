@@ -152,6 +152,7 @@ def main():
     try:
         cli(standalone_mode=False)
     except click.ClickException as e:
+        e.message = scrub(e.message)  # a usage error repeats what was typed, the password included
         e.show()
         sys.exit(e.exit_code)
     except Exception as e:

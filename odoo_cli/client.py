@@ -23,7 +23,7 @@ from typing import Optional, Dict, Any, List, Tuple, Union
 
 import requests
 
-from odoo_cli.redact import display_url, register, scrub
+from odoo_cli.redact import display_url, register, scrub, shown_url
 
 logger = logging.getLogger(__name__)
 
@@ -390,7 +390,7 @@ class OdooClient:
                 raise ValueError("no host")
             requests.Request('POST', f"{url}/jsonrpc").prepare()
         except Exception:
-            raise RequestNotSent(f"Request not sent: the Odoo URL of {where} is not a valid URL ({display_url(url)}).") from None
+            raise RequestNotSent(f"Request not sent: the Odoo URL of {where} is not a valid URL ({shown_url(url, password)}).") from None
 
         self.url = url
         self.db = db

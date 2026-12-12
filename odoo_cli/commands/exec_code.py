@@ -58,41 +58,15 @@ def _detect_env_usage(code: str) -> Tuple[bool, List[dict]]:
 
 
 def _summarize_result(result) -> str:
-    """Generate a brief human-readable summary of the result."""
+    """A status line for the result: its kind and size only, never a value (a script's output stays in the JSON)."""
     if result is None:
         return "executed (no result)"
-
     if isinstance(result, dict):
-        # Try to create a meaningful summary from dict
-        parts = []
-        for key, value in list(result.items())[:4]:  # Max 4 items
-            if isinstance(value, (int, float)):
-                # Format numbers nicely
-                if isinstance(value, float):
-                    parts.append(f"{key}={value:,.2f}")
-                else:
-                    parts.append(f"{key}={value:,}")
-            elif isinstance(value, list):
-                parts.append(f"{key}=[{len(value)} items]")
-            elif isinstance(value, str) and len(value) < 30:
-                parts.append(f"{key}={value!r}")
-        if len(result) > 4:
-            parts.append(f"...+{len(result)-4} more")
-        return ", ".join(parts) if parts else f"dict with {len(result)} keys"
-
+        return f"dict with {len(result)} keys"
     if isinstance(result, list):
         return f"{len(result)} records"
-
-    if isinstance(result, (int, float)):
-        if isinstance(result, float):
-            return f"{result:,.2f}"
-        return f"{result:,}"
-
     if isinstance(result, str):
-        if len(result) > 50:
-            return f"{result[:50]}..."
-        return result
-
+        return f"text, {len(result)} chars"
     return str(type(result).__name__)
 
 
@@ -161,7 +135,7 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
     # wherever it lands (the sign-in, the buffers, the script), and no statement sits between the sign-in and the
     # guard.
     client = None
-    stderr_capture = None
+    stdout_capture = stderr_capture = None
     try:
         client = ctx.client  # signs in
         stdout_capture = io.StringIO()
@@ -258,6 +232,7 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
         interrupted = isinstance(e, KeyboardInterrupt)
         if interrupted and not request_was_sent():
             raise
+        stdout_output = stdout_capture.getvalue() if stdout_capture is not None else ""
         stderr_output = stderr_capture.getvalue() if stderr_capture is not None else ""
         # A request that may have run is no ordinary script failure: its own type and exit code, so a caller
         # need not read the message to learn that the write may have happened.
@@ -279,10 +254,13 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
                 "success": False,
                 "error": message,
                 "error_type": "may_have_run" if may_have_run else "execution",
+                "stdout": stdout_output if stdout_output else None,
                 "stderr": stderr_output if stderr_output else None,
             })
         else:
+            if stdout_output:
+                click.echo(stdout_output, nl=False)
             click.echo(f"Execution error: {message}", err=True)
             if stderr_output:
-                click.echo(stderr_output, err=True)
+                click.echo(stderr_output, nl=False, err=True)
         sys.exit(EXIT_MAY_HAVE_RUN if may_have_run else 1)

@@ -79,7 +79,7 @@ def test_redact_url():
 def test_agent_info_shows_the_configured_url_without_query_or_fragment():
     from odoo_cli.commands.agent_info import agent_info
 
-    client = OdooClient(url=f"https://example.com/odoo?token={SECRET}#{SECRET}", db="demo", username="u", password="x")
+    client = OdooClient(url=f"https://example.com/odoo?token={SECRET}#{SECRET}", db="demo", username="u", password="pw-secret1")
     result = CliRunner().invoke(agent_info, ["--json"], obj=SimpleNamespace(client=client, config={}, json_mode=True))
     assert result.exit_code == 0, result.output
     assert SECRET not in result.output and "https://example.com/odoo" in result.output

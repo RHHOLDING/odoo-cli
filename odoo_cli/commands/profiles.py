@@ -12,7 +12,7 @@ from typing import Optional
 
 from odoo_cli.models.context import CliContext
 from odoo_cli.models.profile import ProfileManager
-from odoo_cli.redact import display_url, register, scrub
+from odoo_cli.redact import register, scrub, shown_url
 from odoo_cli.utils.output import output_json, output_error
 
 
@@ -80,7 +80,7 @@ def list_profiles(ctx: Optional[CliContext], json_mode: bool):
         profile = pm.profiles[name]
         profile_list.append({
             "name": name,
-            "url": display_url(profile.url),
+            "url": shown_url(profile.url, profile.password),
             "db": profile.db,
             "default": profile.default,
             "readonly": profile.readonly,
@@ -143,7 +143,7 @@ def show_profile(ctx: Optional[CliContext], profile_name: str, json_mode: bool):
         })
     else:
         click.echo(f"Profile: {profile_name}")
-        click.echo(f"  URL:        {display_url(profile.url)}")
+        click.echo(f"  URL:        {shown_url(profile.url, profile.password)}")
         click.echo(f"  Database:   {profile.db}")
         click.echo(f"  Username:   {profile.username}")
         click.echo(f"  Password:   ***")
@@ -206,12 +206,12 @@ def test_profile(ctx: Optional[CliContext], profile_name: str, json_mode: bool):
                 "profile": profile_name,
                 "status": "connected",
                 "server_version": version,
-                "url": display_url(profile.url),
+                "url": shown_url(profile.url, profile.password),
                 "db": profile.db,
             })
         else:
             click.echo(f"✓ Profile '{profile_name}' connected successfully!")
-            click.echo(f"  Server: {display_url(profile.url)}")
+            click.echo(f"  Server: {shown_url(profile.url, profile.password)}")
             click.echo(f"  Version: {version}")
 
     except Exception as e:
@@ -255,14 +255,14 @@ def current_profile(ctx: Optional[CliContext], json_mode: bool):
         output_json({
             "success": True,
             "active_profile": active,
-            "url": display_url(profile.url) if profile else None,
+            "url": shown_url(profile.url, profile.password) if profile else None,
             "db": profile.db if profile else None,
             "source": "ODOO_PROFILE env var" if active else "default",
         })
     else:
         click.echo(f"Active profile: {active}")
         if profile:
-            click.echo(f"  URL: {display_url(profile.url)}")
+            click.echo(f"  URL: {shown_url(profile.url, profile.password)}")
             click.echo(f"  DB:  {profile.db}")
 
 
@@ -470,7 +470,7 @@ def delete_profile(
     # Confirm deletion unless forced
     if not force and not json_mode:
         click.echo(f"Profile: {profile_name}")
-        click.echo(f"  URL: {display_url(profile.url)}")
+        click.echo(f"  URL: {shown_url(profile.url, profile.password)}")
         click.echo(f"  DB:  {profile.db}")
         if not click.confirm("Delete this profile?"):
             click.echo("Cancelled.")

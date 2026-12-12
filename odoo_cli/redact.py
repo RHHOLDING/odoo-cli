@@ -23,7 +23,7 @@ _USERINFO_CHAR = r"(?:[A-Za-z0-9\-._~!$&'()*+,;=]|%[0-9A-Fa-f]{2})"
 # Only where an authority starts: after '//', or standing alone (start of text, after whitespace, a quote or a
 # bracket), never inside a path.
 _BARE_USERINFO = re.compile(
-    rf"(?:(?<=//)|(?<![^\s'\"(<\[]))(?!'){_USERINFO_CHAR}+:(?:{_USERINFO_CHAR}|:)*@(?=[A-Za-z0-9\[])")
+    rf"(?:(?<![^\s'\"(<\[])(?P<slashes>//)?|(?<=://))(?!'){_USERINFO_CHAR}+:(?:{_USERINFO_CHAR}|:)*@(?=[A-Za-z0-9\[])")
 _PCT = re.compile(r"(%[0-9A-Fa-f]{2})")
 # (configured address, password) pairs of this process: registered when a client or a config is built, so that the
 # top-level handler can scrub an error raised before any client exists.
@@ -49,10 +49,16 @@ def display_url(url: Any, host_first: bool = True) -> str:
         if parts.netloc:
             shown = f"{prefix}{parts.netloc.rpartition('@')[2]}{parts.path}"
         else:
-            shown = parts.path
+            shown = (f"{parts.scheme}:{parts.path}" if parts.scheme else parts.path) if parts.path else ""
         return shown if shown and shown != prefix else INVALID_URL
     except Exception:
         return INVALID_URL
+
+
+def shown_url(url: Any, password: Optional[str] = None) -> str:
+    """A configured address as it may be displayed: ``display_url`` through the full scrubber (the password and every
+    configured query value are masked wherever they appear in it, the path included)."""
+    return scrub(display_url(url), url if isinstance(url, str) else None, password)
 
 
 @functools.lru_cache(maxsize=256)
@@ -102,6 +108,33 @@ def _url_pieces(url: str) -> Tuple[Tuple[str, str], ...]:
         for form in _spellings(value):
             pieces[form] = replacement
     return tuple(pieces.items())
+
+
+_SPACE_FORMS = r"(?:\+|%20|%2[Bb]| )"
+
+
+def _value_pattern(value: str) -> str:
+    """A regex for one query value in every spelling: '+', '%20', '%2B' and a space stand for each other, percent
+    escapes match in either case."""
+    alternatives = []
+    for form in sorted(_spellings(value), key=len, reverse=True):
+        tokens = re.split(r"(\+|%20|%2[Bb]| )", form)
+        alternatives.append("".join(_SPACE_FORMS if i % 2 else _pct_insensitive(t).pattern for i, t in enumerate(tokens) if t))
+    return "(?:" + "|".join(alternatives) + ")"
+
+
+@functools.lru_cache(maxsize=32)
+def _query_patterns(url: str) -> Tuple["re.Pattern[str]", ...]:
+    """One pattern per ``name=value`` of the configured query: the value is masked after its name, whatever its length
+    and spelling, whichever other parameters are present."""
+    query = url.strip().partition("#")[0].partition("?")[2]
+    patterns = []
+    for pair in query.split("&"):
+        name, eq, value = pair.partition("=")
+        if eq and name and value:
+            names = "|".join(_pct_insensitive(n).pattern for n in sorted(_spellings(name), key=len, reverse=True))
+            patterns.append(re.compile(rf"(?P<name>{names})=(?:{_value_pattern(value)})"))
+    return tuple(patterns)
 
 
 @functools.lru_cache(maxsize=256)
@@ -156,4 +189,7 @@ def _scrub(text: str, url: Optional[str], password: Optional[str]) -> str:
             text = _pct_insensitive(literal).sub(lambda _: pieces[literal], text)
         else:
             text = text.replace(literal, pieces[literal])
-    return _BARE_USERINFO.sub("***@", text)
+    for configured, _ in pairs:
+        for pattern in _query_patterns(configured) if configured else ():
+            text = pattern.sub(lambda m: f"{m.group('name')}=<redacted>", text)
+    return _BARE_USERINFO.sub(lambda m: (m.group("slashes") or "") + "***@", text)
