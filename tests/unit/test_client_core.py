@@ -84,6 +84,9 @@ class TestOdooClientInit:
         assert client.verify_ssl is False
 
 
+READ_PAYLOAD = {"params": {"service": "common", "method": "login", "args": []}}
+
+
 class TestRetryDecorator:
     """Test retry decorator functionality."""
 
@@ -92,10 +95,10 @@ class TestRetryDecorator:
         mock_func = Mock(return_value="success")
 
         @retry_on_network_error(max_retries=3, delay=0.01)
-        def test_func():
+        def test_func(_self, _payload):
             return mock_func()
 
-        result = test_func()
+        result = test_func(None, READ_PAYLOAD)
         assert result == "success"
         assert mock_func.call_count == 1
 
@@ -110,10 +113,10 @@ class TestRetryDecorator:
         )
 
         @retry_on_network_error(max_retries=3, delay=0.01)
-        def test_func():
+        def test_func(_self, _payload):
             return mock_func()
 
-        result = test_func()
+        result = test_func(None, READ_PAYLOAD)
         assert result == "success"
         assert mock_func.call_count == 3
 
@@ -122,11 +125,11 @@ class TestRetryDecorator:
         mock_func = Mock(side_effect=_refused())
 
         @retry_on_network_error(max_retries=3, delay=0.01)
-        def test_func():
+        def test_func(_self, _payload):
             return mock_func()
 
         with pytest.raises(requests.exceptions.ConnectionError):
-            test_func()
+            test_func(None, READ_PAYLOAD)
 
         assert mock_func.call_count == 3
 
@@ -135,11 +138,11 @@ class TestRetryDecorator:
         mock_func = Mock(side_effect=ValueError("not a network error"))
 
         @retry_on_network_error(max_retries=3, delay=0.01)
-        def test_func():
+        def test_func(_self, _payload):
             return mock_func()
 
         with pytest.raises(ValueError):
-            test_func()
+            test_func(None, READ_PAYLOAD)
 
         assert mock_func.call_count == 1
 

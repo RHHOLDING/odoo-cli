@@ -96,14 +96,14 @@ def test_a_connect_timeout_is_retried(monkeypatch):
 def test_a_remote_disconnect_after_sending_is_not_retried_and_says_it_may_have_run(monkeypatch):
     client, calls = make_client([remote_disconnect()], monkeypatch)
     with pytest.raises(RequestMayHaveRun, match="may have run on the server.*not sent again"):
-        client.search("res.partner", [])
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
     assert len(calls) == 1
 
 
 def test_a_connection_reset_is_not_retried(monkeypatch):
     client, calls = make_client([reset()], monkeypatch)
     with pytest.raises(RequestMayHaveRun):
-        client.search("res.partner", [])
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
     assert len(calls) == 1
 
 
@@ -111,7 +111,7 @@ def test_a_connection_error_without_a_reason_is_not_retried(monkeypatch):
     # Not provably unsent: left as it is, never sent twice.
     client, calls = make_client([requests.exceptions.ConnectionError("?")], monkeypatch)
     with pytest.raises(RequestMayHaveRun):
-        client.search("res.partner", [])
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
     assert len(calls) == 1
 
 
@@ -119,7 +119,7 @@ def test_a_refusal_wrapped_with_a_broken_read_is_not_retried(monkeypatch):
     mixed = requests.exceptions.ConnectionError(MaxRetryError(None, "/jsonrpc", NewConnectionError(None, "refused")), remote_disconnect())
     client, calls = make_client([mixed], monkeypatch)
     with pytest.raises(RequestMayHaveRun):
-        client.search("res.partner", [])
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
     assert len(calls) == 1
 
 
@@ -149,7 +149,7 @@ def test_a_refused_connection_chained_as_urllib3_does_is_retried(monkeypatch):
 def test_a_307_answer_is_not_followed_and_the_post_is_sent_once(monkeypatch):
     client, calls = make_client([Redirect(307, "https://elsewhere.example/jsonrpc")], monkeypatch)
     with pytest.raises(RequestMayHaveRun, match="307.*https://elsewhere.example/jsonrpc.*not followed"):
-        client.search("res.partner", [])
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
     assert len(calls) == 1
     assert all(kwargs.get("allow_redirects") is False for kwargs in client.posted)
 
@@ -240,11 +240,11 @@ def test_a_307_with_a_malformed_location_exits_4(monkeypatch):
     client, adapter = adapter_client([(307, {"Location": "http://[::1"}, b"")], monkeypatch)
     client.uid = 2
     with pytest.raises(RequestMayHaveRun):
-        client.search("res.partner", [])
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
     assert len(adapter.sent) == 1
     client, adapter = adapter_client([(307, {"Location": "http://[::1"}, b"")], monkeypatch)
     client.uid = 2
-    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.search('res.partner', [])"], obj=SimpleNamespace(client=client, json_mode=True))
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'name': 'x'}])"], obj=SimpleNamespace(client=client, json_mode=True))
     assert result.exit_code == 4, result.output
     assert json.loads(result.output)["data"]["error_type"] == "may_have_run"
 
@@ -416,3 +416,116 @@ def test_a_request_that_cannot_be_prepared_is_not_may_have_run(monkeypatch):
     with pytest.raises(client_module.RequestNotSent):
         client.execute("res.partner", "write", [[1], {"name": "x"}])
     assert adapter.sent == []
+
+
+def test_a_write_with_a_post_send_reset_chained_under_a_connect_timeout_marker_is_sent_exactly_once_and_exits_4(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    def chained():
+        try:
+            try:
+                raise ConnectionResetError(54, "Connection reset by peer")
+            except ConnectionResetError as reset_error:
+                raise ProtocolError("Connection aborted.", reset_error)
+        except ProtocolError as sent:
+            return requests.exceptions.ConnectTimeout(MaxRetryError(None, "/jsonrpc", ConnectTimeoutError(None, "connect timed out")), sent)
+
+    client, calls = make_client([chained(), chained(), chained()], monkeypatch)
+    with pytest.raises(RequestMayHaveRun):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert len(calls) == 1
+    client, calls = make_client([chained(), chained(), chained()], monkeypatch)
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'name': 'x'}])"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 4, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "may_have_run"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("make_error", [refused, connect_timeout, urllib3_refused], ids=["refused", "connect-timeout", "urllib3-chain"])
+def test_a_write_with_a_proven_connect_refusal_exits_1_without_a_resend(make_error, monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, calls = make_client([make_error(), make_error(), make_error()], monkeypatch)
+    with pytest.raises(client_module.RequestNotSent, match="not sent"):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert len(calls) == 1
+    client, calls = make_client([make_error()], monkeypatch)
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'name': 'x'}])"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "execution"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("make_error", [remote_disconnect, reset, lambda: requests.exceptions.ConnectionError("?")],
+                         ids=["remote-disconnect", "reset", "no-reason"])
+def test_a_read_with_an_ambiguous_failure_is_retried_and_succeeds(make_error, monkeypatch):
+    client, calls = make_client([make_error(), make_error()], monkeypatch)
+    assert client.search("res.partner", []) == [7]
+    assert len(calls) == 3
+
+
+def test_a_read_that_keeps_failing_is_sent_three_times_and_then_fails(monkeypatch):
+    client, calls = make_client([reset(), reset(), reset()], monkeypatch)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        client.search("res.partner", [])
+    assert len(calls) == 3
+
+
+def test_a_read_timeout_is_not_retried_even_for_a_read(monkeypatch):
+    client, calls = make_client([requests.exceptions.ReadTimeout("read timed out")], monkeypatch)
+    with pytest.raises(client_module.ServerStillRunningTimeout):
+        client.search("res.partner", [])
+    assert len(calls) == 1
+
+
+def test_login_is_retried_after_an_ambiguous_failure(monkeypatch):
+    client, adapter = adapter_client([], monkeypatch)
+    answers = [reset(), reset(), None]
+    original = adapter.send
+
+    def send(request, **kwargs):
+        error = answers.pop(0)
+        if error is not None:
+            adapter.sent.append(request)
+            raise error
+        return original(request, **kwargs)
+
+    adapter.send = send
+    monkeypatch.setattr(client_module.time, "sleep", lambda _s: None)
+    client.connect()
+    assert client.uid == 7
+    assert len(adapter.sent) == 3
+
+
+@pytest.mark.parametrize("params,expected", [
+    ({"service": "common", "method": "login", "args": []}, True),
+    ({"service": "common", "method": "version", "args": []}, True),
+    ({"service": "common", "method": "authenticate", "args": []}, True),
+    ({"service": "object", "method": "execute_kw", "args": ["d", 2, "p", "res.partner", "search_read", [], {}]}, True),
+    ({"service": "object", "method": "execute", "args": ["d", 2, "p", "res.partner", "read", [1]]}, True),
+    ({"service": "object", "method": "execute_kw", "args": ["d", 2, "p", "res.partner", "write", [[1], {}], {}]}, False),
+    ({"service": "object", "method": "execute_kw", "args": ["d", 2, "p", "res.partner", "web_search_read", [], {}]}, False),
+    ({"service": "object", "method": "execute_kw", "args": ["d", 2, "p", "res.partner", "a_new_method", [], {}]}, False),
+    ({"service": "object", "method": "execute_kw", "args": ["d", 2]}, False),
+    ({"service": "object", "method": "execute_kw", "args": "nope"}, False),
+    ({"service": "db", "method": "list", "args": []}, False),
+    ({"service": "common", "method": "something_new", "args": []}, False),
+    ({}, False),
+], ids=lambda v: v if isinstance(v, bool) else None)
+def test_a_method_not_on_the_read_list_is_treated_as_a_write(params, expected):
+    assert client_module.is_read_call({"params": params}) is expected
+    assert client_module.is_read_call(None) is False
+    assert client_module.is_read_call({"params": None}) is False
+
+
+def test_a_walker_node_reached_below_and_beside_a_never_sent_marker_is_judged_per_path():
+    shared = ConnectionResetError(54, "reset")
+    marker = NewConnectionError(None, "refused")
+    marker.__cause__ = shared  # below the never-sent marker: the same refusal, ignored
+    error = requests.exceptions.ConnectionError(shared, MaxRetryError(None, "/jsonrpc", marker))  # and beside it: sent
+    assert client_module._never_sent(error) is False
+    assert any(node is shared and not beneath for node, beneath in client_module._explicit_chain(error))

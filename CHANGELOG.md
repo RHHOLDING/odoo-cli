@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.3.0] - 2026-12-12
 
+**odoo-cli no longer sends any write twice: only the listed read methods are retried; every other call is sent once, exit 1 when it provably never left, exit 4 (may_have_run) otherwise.**
+
 A write whose connection broke after it was sent could run twice: the client sent it again on any
 connection error. Changes behaviour on purpose.
 
@@ -14,16 +16,15 @@ connection error. Changes behaviour on purpose.
 - `odoo-cli --version` prints `odoo-cli <version>` (the version of the package the running process imported) and exits 0. It is eager: no profile, config file or network is read.
 
 ### Changed
-- **A request is sent again only when the connection to Odoo could not be opened. Once a request may have reached Odoo, every failure that is not a valid JSON-RPC answer ends with exit 4 (error_type may_have_run) and the request is not sent again.** Retried (as before, max 3 attempts, 2 s apart): urllib3 `NewConnectionError`
-  (refused), `NameResolutionError`, `ConnectTimeoutError`, `requests.ConnectTimeout`. Every other
-  `ConnectionError` -- aborted, reset, remote disconnected, protocol error, or one without a known
-  reason -- fails at once with `RequestMayHaveRun` (a `requests.ConnectionError`): the request may
-  have run on the server, it was not sent again, check the result before repeating it. The explicit error chain
-  (`args`, `reason`, `__cause__`; never the implicit `__context__`) is read whole: any sent-side marker in it
-  (protocol error, read timeout, bad or undecodable body, an `http.client` error) means it may have run, also one a
-  connect failure was chained from; a builtin socket error beneath a never-sent marker is the same refusal and is ignored
-  (urllib3 chains `NewConnectionError` from `ConnectionRefusedError`, which is retried). The read-timeout check
-  reads the same chain. No flag turns this off.
+- **odoo-cli no longer sends any write twice: only the listed read methods are retried; every other call is sent once, exit 1 when it provably never left, exit 4 (may_have_run) otherwise.** Retried (3 attempts, 2 s apart, after any transport failure): `common` `version`, `login`, `authenticate`; `object` `execute_kw`/`execute` with the model method `search`, `search_read`, `read`, `search_count`, `fields_get`, `name_search`, `read_group`, `check_access_rights` (decided from the outgoing payload by `is_read_call`; an unknown or unparsable call is a write). A read timeout is never retried, also for a read. A write is sent exactly once: if the exception chain proves that the connection could not be opened
+  (urllib3 `NewConnectionError`, `NameResolutionError`, `ConnectTimeoutError`, `requests.ConnectTimeout`, and no sent-side
+  marker), it fails with `RequestNotSent` (`exec`: `error_type "execution"`, exit 1); every other failure is
+  `RequestMayHaveRun` (a `requests.ConnectionError`: aborted, reset, remote disconnected, protocol error, one without a known
+  reason; `exec`: exit 4). The explicit error chain (`args`, `reason`, `__cause__`; never the implicit `__context__`) only
+  labels the failure, it never decides another send: any sent-side marker in it (protocol error, read timeout, bad or
+  undecodable body, an `http.client` error) means it may have run, also one a connect failure was chained from. A builtin
+  socket error beneath a never-sent marker is the same refusal and is ignored; the chain is walked by path, so the same
+  error reached beside a marker still counts. No flag turns this off.
 - **A redirect is never followed, on any request.** JSON-RPC needs none, and following a 307/308 would send the body (a
   login's credentials, a write) again to another address. Login and every RPC are sent with `allow_redirects=False`; a 3xx
   on login fails naming the status and the `Location` (exit 1, `connection`); a 3xx on an RPC raises `RequestMayHaveRun`.
@@ -42,7 +43,7 @@ connection error. Changes behaviour on purpose.
   with exit code 4** (until now `execution`, exit 1, like any script failure), so a caller that uses exit 4 as "do not
   repeat" also stops on a read timeout whose write may still be running. The answer is wrapped as before:
   `{"success": true, "data": {"success": false, "error_type": "may_have_run", ...}}`. Exit codes of `exec`: 0 success; 1
-  script failure, and a connection or login failure before the script runs (rejected credentials are exit 1, `connection`); 2 an
+  script failure, a request that provably never left (`RequestNotSent`), and a connection or login failure before the script runs (rejected credentials are exit 1, `connection`); 2 an
   unknown profile (`profile_not_found`, before any connection); 3 an operation refused (e.g. `env` used in a script); 4 may have run.
 
 ## [2.2.0] - 2026-11-18

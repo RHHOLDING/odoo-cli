@@ -224,12 +224,13 @@ def _explicit_chain(exc: BaseException):
     except ImportError:  # urllib3 1.x
         NameResolutionError = NewConnectionError
     unsent = (NewConnectionError, NameResolutionError, ConnectTimeoutError, requests.exceptions.ConnectTimeout)
-    seen, stack = [], [(exc, False)]
+    seen, stack = set(), [(exc, False)]
     while stack:
         current, beneath = stack.pop()
-        if not isinstance(current, BaseException) or any(current is c for c in seen):
+        # By path, not by node: the same error reached once below a never-sent marker and once not is two findings.
+        if not isinstance(current, BaseException) or (id(current), beneath) in seen:
             continue
-        seen.append(current)
+        seen.add((id(current), beneath))
         yield current, beneath
         below = beneath or isinstance(current, unsent)
         stack.extend((x, below) for x in current.args)
@@ -278,48 +279,70 @@ def _is_answer(data: Any, request_id: Any) -> bool:
     return "result" in data
 
 
+# Calls that may be sent again after a transport failure, because running them twice changes nothing.
+RETRY_COMMON_METHODS = frozenset({'version', 'login', 'authenticate'})
+RETRY_MODEL_METHODS = frozenset({
+    'search', 'search_read', 'read', 'search_count', 'fields_get', 'name_search', 'read_group', 'check_access_rights',
+})
+
+
+def is_read_call(payload: Any) -> bool:
+    """
+    True only for a call on the read allowlist, decided from the outgoing payload: service "common" with
+    version/login/authenticate, or service "object" execute_kw/execute whose model method (the 5th argument, after
+    db, uid, password, model) is in RETRY_MODEL_METHODS. Anything else -- another method, an unknown or new one, a
+    payload this function cannot parse -- is a write.
+    """
+    try:
+        params = payload["params"]
+        service, method = params["service"], params["method"]
+        if service == "common":
+            return method in RETRY_COMMON_METHODS
+        if service == "object" and method in ('execute_kw', 'execute'):
+            return params["args"][4] in RETRY_MODEL_METHODS
+    except (KeyError, IndexError, TypeError):
+        pass
+    return False
+
+
 def retry_on_network_error(max_retries: int = 3, delay: float = 2.0):
     """
-    Decorator to retry a function when its request never reached the server.
+    Decorator for a method ``f(self, payload, ...)`` that sends one JSON-RPC request.
 
-    Only a connection that could not be made is retried (refused, name not resolved, connect timeout).
-    A read timeout is not: the request reached the server, which keeps running it (and holds a worker)
-    until it finishes. A connection that broke after the request was sent is not either (aborted, reset,
-    remote disconnected): the server may have run it, and a retry would run a write twice. Both fail at
-    once.
-
-    Args:
-        max_retries: Maximum number of attempts
-        delay: Delay in seconds between retries
+    The method of the call decides (is_read_call), not the error: a call on the read allowlist is sent again after
+    any transport failure (up to max_retries attempts, ``delay`` seconds apart), since a read is idempotent. Every
+    other call is sent exactly once. After a failure the exception chain only labels it: a connection that provably
+    could not be opened (refused, name not resolved, connect timeout) is RequestNotSent (the request never left);
+    anything else is RequestMayHaveRun. A read timeout is never retried, also for a read: the server keeps running the
+    call and holds a worker until it finishes.
     """
     def decorator(func):
         @wraps(func)
-        def wrapper(*args, **kwargs):
-            last_exception = None
-
-            for attempt in range(max_retries):
+        def wrapper(self, payload, *args, **kwargs):
+            attempts = max_retries if is_read_call(payload) else 1
+            for attempt in range(attempts):
                 try:
-                    return func(*args, **kwargs)
-                except RequestMayHaveRun:
-                    raise
+                    return func(self, payload, *args, **kwargs)
                 except requests.exceptions.ConnectionError as e:
-                    if not _never_sent(e):
+                    if _is_read_timeout(e):
+                        raise
+                    if attempts == 1:  # a write: the chain labels the failure, it never decides another send
+                        if isinstance(e, RequestMayHaveRun):
+                            raise
+                        if _never_sent(e):
+                            raise RequestNotSent(
+                                f"Request not sent: the connection to Odoo could not be opened ({e})"
+                            ) from e
                         raise RequestMayHaveRun(
                             f"The connection broke after the request may have been sent: it may have run on "
                             f"the server, and it was not sent again. Check the result before you repeat it. ({e})"
                         ) from e
-                    last_exception = e
-                    if attempt < max_retries - 1:
-                        logger.warning(
-                            f"Network error (attempt {attempt + 1}/{max_retries}): {str(e)}. "
-                            f"Retrying in {delay}s..."
-                        )
-                        time.sleep(delay)
-                    continue
-
-            # All retries exhausted
-            if last_exception:
-                raise last_exception
+                    if attempt == attempts - 1:
+                        raise
+                    logger.warning(
+                        f"Network error (attempt {attempt + 1}/{attempts}): {str(e)}. Retrying in {delay}s..."
+                    )
+                    time.sleep(delay)
 
         return wrapper
     return decorator
@@ -431,8 +454,8 @@ class OdooClient:
                 "id": 1
             }
 
-            # Send request
-            response = self._post(payload)
+            # Send request (login is a read: sent again after a transport failure, like any call on the read allowlist)
+            response = self._post_retrying(payload)
             status = getattr(response, 'status_code', None)
             if isinstance(status, int) and 300 <= status < 400:
                 raise ConnectionError(
@@ -467,6 +490,10 @@ class OdooClient:
             raise ConnectionError(f"Failed to connect to Odoo server: {str(e)}")
         except requests.exceptions.RequestException as e:
             raise ConnectionError(f"Failed to connect to Odoo server: {str(e)}")
+
+    @retry_on_network_error(max_retries=3, delay=2.0)
+    def _post_retrying(self, payload: Dict[str, Any]) -> 'requests.Response':
+        return self._post(payload)
 
     def _login_timeout(self) -> 'ServerStillRunningTimeout':
         return ServerStillRunningTimeout(
