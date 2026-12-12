@@ -42,7 +42,8 @@ class CliContext:
                 password=self.config.get('password'),
                 timeout=self.config.get('timeout', 30),
                 verify_ssl=self.config.get('verify_ssl', True),
-                readonly=self.config.get('readonly', False)
+                readonly=self.config.get('readonly', False),
+                profile=self.config.get('_profile'),
             )
             # Apply global force mode if set
             if self.force_mode:

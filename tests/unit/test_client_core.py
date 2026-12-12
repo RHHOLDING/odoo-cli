@@ -5,8 +5,13 @@ Tests client initialization, configuration, and basic operations.
 
 import pytest
 from unittest.mock import Mock, patch, MagicMock
-from odoo_cli.client import OdooClient, retry_on_network_error
+from odoo_cli.client import OdooClient
 import requests
+
+
+def _refused():
+    from urllib3.exceptions import MaxRetryError, NewConnectionError
+    return requests.exceptions.ConnectionError(MaxRetryError(None, "/jsonrpc", NewConnectionError(None, "Connection refused")))
 
 
 class TestOdooClientInit:
@@ -77,66 +82,6 @@ class TestOdooClientInit:
             verify_ssl=False
         )
         assert client.verify_ssl is False
-
-
-class TestRetryDecorator:
-    """Test retry decorator functionality."""
-
-    def test_retry_succeeds_on_first_call(self):
-        """Test retry decorator when function succeeds immediately."""
-        mock_func = Mock(return_value="success")
-
-        @retry_on_network_error(max_retries=3, delay=0.01)
-        def test_func():
-            return mock_func()
-
-        result = test_func()
-        assert result == "success"
-        assert mock_func.call_count == 1
-
-    def test_retry_succeeds_after_failures(self):
-        """Test retry decorator recovers after transient failures."""
-        mock_func = Mock(
-            side_effect=[
-                requests.exceptions.ConnectionError("error"),
-                requests.exceptions.ConnectionError("error"),
-                "success"
-            ]
-        )
-
-        @retry_on_network_error(max_retries=3, delay=0.01)
-        def test_func():
-            return mock_func()
-
-        result = test_func()
-        assert result == "success"
-        assert mock_func.call_count == 3
-
-    def test_retry_exhausts_max_retries(self):
-        """Test retry decorator raises after max retries."""
-        mock_func = Mock(side_effect=requests.exceptions.ConnectionError("error"))
-
-        @retry_on_network_error(max_retries=3, delay=0.01)
-        def test_func():
-            return mock_func()
-
-        with pytest.raises(requests.exceptions.ConnectionError):
-            test_func()
-
-        assert mock_func.call_count == 3
-
-    def test_retry_does_not_retry_value_error(self):
-        """Test retry decorator does not retry non-network errors."""
-        mock_func = Mock(side_effect=ValueError("not a network error"))
-
-        @retry_on_network_error(max_retries=3, delay=0.01)
-        def test_func():
-            return mock_func()
-
-        with pytest.raises(ValueError):
-            test_func()
-
-        assert mock_func.call_count == 1
 
 
 class TestClientExecute:

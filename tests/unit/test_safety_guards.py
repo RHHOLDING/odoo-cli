@@ -6,6 +6,7 @@ and a named profile that does not exist stops the run instead of falling back.
 import json
 
 import pytest
+from types import SimpleNamespace
 from click.testing import CliRunner
 
 import odoo_cli.config as config_module
@@ -14,9 +15,18 @@ from odoo_cli.client import OdooClient
 from odoo_cli.config import ProfileNotFoundError, load_config
 
 
+def _decode(body):
+    """The request body the client sends, as the dict it was built from."""
+    import json as _json
+    return _json.loads(body)
+
+
 class FakeResponse:
-    def json(self):
-        return {"result": []}
+    status_code = 200
+    content = b""
+
+    def json(self, **kwargs):
+        return {"jsonrpc": "2.0", "id": 1, "result": []}
 
 
 def readonly_client(readonly=True):
@@ -25,11 +35,12 @@ def readonly_client(readonly=True):
     client.uid = 2  # connected
     calls = []
 
-    def post(url, json=None, **kwargs):
+    def post(prepared, **kwargs):
+        json = _decode(prepared.body)
         calls.append(json["params"]["args"][4])
         return FakeResponse()
 
-    client.session.post = post
+    client.session.send = post
     return client, calls
 
 
@@ -72,7 +83,7 @@ class TestReadonlyGuard:
                 "params": {"service": "db", "method": "drop", "args": ["master", "demo"]}}
         with pytest.raises(PermissionError, match="db.drop"):
             client._jsonrpc_call(drop)
-        client.session.post = lambda url, json=None, **kw: calls.append(json["params"]["method"]) or FakeResponse()
+        client.session.send = lambda prepared, **kw: calls.append(_decode(prepared.body)["params"]["method"]) or FakeResponse()
         client._jsonrpc_call({**drop, "params": {"service": "db", "method": "list", "args": []}})
         assert calls == ["list"]
 

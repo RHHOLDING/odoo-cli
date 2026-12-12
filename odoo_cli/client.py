@@ -6,21 +6,20 @@ offering 75% higher throughput and 43% faster response times compared to XML-RPC
 
 Features:
 - Persistent HTTP session with connection pooling
-- Retry on connection errors only (2s delay, max 3 attempts); a timeout is not retried, the
-  server keeps running the call
+- No automatic retry: every call is sent once. A failure that provably never left the machine is
+  RequestNotSent (exit 1); any other failure after the send is RequestMayHaveRun (exit 4)
 - Refuses known heavy scans on production unless overridden
 - Response caching for frequently accessed data
 - Configurable timeout and SSL verification
 """
 
 import json
+import threading
 import os
 import re
-import time
 import logging
 import urllib.parse
-from typing import Optional, Dict, Any, List, Union
-from functools import wraps
+from typing import Optional, Dict, Any, List, Tuple, Union
 
 import requests
 
@@ -29,6 +28,17 @@ logger = logging.getLogger(__name__)
 
 class ServerStillRunningTimeout(TimeoutError):
     """No answer within the client timeout. The server is still running the call."""
+
+
+class RequestNotSent(ValueError):
+    """The request could not be built (a value JSON cannot carry, an unusable url): nothing was sent."""
+
+
+class RequestMayHaveRun(requests.exceptions.ConnectionError):
+    """The connection broke after the request may have been sent: it may have run on the server, and it was not sent again."""
+
+
+MAY_HAVE_RUN_ERRORS = (RequestMayHaveRun, ServerStillRunningTimeout)  # a failure after the send: exit 4, error_type may_have_run
 
 
 class HeavyQueryRefused(PermissionError):
@@ -203,56 +213,114 @@ def heavy_query_reason(model: str, method: str, args: tuple, kwargs: Dict[str, A
     return None
 
 
+def _explicit_chain(exc: BaseException):
+    """
+    Every exception reachable along the links requests and urllib3 set on purpose: `args`, `reason` and the explicit
+    `__cause__` (`raise ... from`) -- never the implicit `__context__`, which only says another error was being
+    handled when this one was raised. Yields (exception, beneath_a_never_sent_marker).
+    """
+    from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+    try:
+        from urllib3.exceptions import NameResolutionError
+    except ImportError:  # urllib3 1.x
+        NameResolutionError = NewConnectionError
+    unsent = (NewConnectionError, NameResolutionError, ConnectTimeoutError, requests.exceptions.ConnectTimeout)
+    seen, stack = set(), [(exc, False)]
+    while stack:
+        current, beneath = stack.pop()
+        # By path, not by node: the same error reached once below a never-sent marker and once not is two findings.
+        if not isinstance(current, BaseException) or (id(current), beneath) in seen:
+            continue
+        seen.add((id(current), beneath))
+        yield current, beneath
+        below = beneath or isinstance(current, unsent)
+        stack.extend((x, below) for x in current.args)
+        stack.extend((x, below) for x in (getattr(current, 'reason', None), current.__cause__) if x is not None)
+
+
 def _is_read_timeout(exc: BaseException) -> bool:
     """A read timeout that requests wraps in a ConnectionError (raised while reading the body)."""
     from urllib3.exceptions import ReadTimeoutError
-    seen = set()
-    while exc is not None and id(exc) not in seen:
-        seen.add(id(exc))
-        if isinstance(exc, (ReadTimeoutError, requests.exceptions.ReadTimeout)):
-            return True
-        if any(isinstance(arg, ReadTimeoutError) for arg in getattr(exc, 'args', ())):
-            return True
-        exc = exc.__cause__ or exc.__context__
-    return False
+    return any(isinstance(e, (ReadTimeoutError, requests.exceptions.ReadTimeout)) for e, _ in _explicit_chain(exc))
 
 
-def retry_on_network_error(max_retries: int = 3, delay: float = 2.0):
+def _never_sent(exc: BaseException) -> bool:
     """
-    Decorator to retry a function on connection errors.
-
-    Only a connection that could not be made or broke is retried. A read timeout is not: the
-    request reached the server, which keeps running it (and holds a worker) until it finishes, so a
-    retry would run the same work again next to it.
-
-    Args:
-        max_retries: Maximum number of retry attempts
-        delay: Delay in seconds between retries
+    True only when the connection to Odoo could not be opened (refused, name not resolved, connect timeout) and
+    nothing in the explicit chain says the request was on the wire. Any sent-side marker anywhere in the chain
+    (protocol error, read timeout, bad response, http.client error, a broken or undecodable body) means it may
+    have run -- also one a never-sent marker was chained from. A builtin socket error beneath a never-sent
+    marker is ignored: urllib3 chains `NewConnectionError` from `ConnectionRefusedError`, the same refusal.
     """
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            last_exception = None
+    import http.client
+    from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ProtocolError, ReadTimeoutError, ResponseError
+    try:
+        from urllib3.exceptions import NameResolutionError
+    except ImportError:  # urllib3 1.x
+        NameResolutionError = NewConnectionError
+    unsent = (NewConnectionError, NameResolutionError, ConnectTimeoutError, requests.exceptions.ConnectTimeout)
+    sent = (ProtocolError, ReadTimeoutError, ResponseError, http.client.HTTPException, EOFError,
+            requests.exceptions.ReadTimeout, requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError)
+    if any(getattr(e, 'response', None) is not None for e, _ in _explicit_chain(exc)):
+        return False  # an answer exists somewhere in the explicit chain: the request reached the server
+    found_unsent = found_sent = False
+    for current, beneath in _explicit_chain(exc):
+        if isinstance(current, unsent):
+            found_unsent = True
+        elif isinstance(current, sent) or (isinstance(current, ConnectionError) and not beneath):
+            found_sent = True
+    return found_unsent and not found_sent
 
-            for attempt in range(max_retries):
-                try:
-                    return func(*args, **kwargs)
-                except requests.exceptions.ConnectionError as e:
-                    last_exception = e
-                    if attempt < max_retries - 1:
-                        logger.warning(
-                            f"Network error (attempt {attempt + 1}/{max_retries}): {str(e)}. "
-                            f"Retrying in {delay}s..."
-                        )
-                        time.sleep(delay)
-                    continue
 
-            # All retries exhausted
-            if last_exception:
-                raise last_exception
+def _is_answer(data: Any, request_id: Any) -> bool:
+    """A JSON-RPC 2.0 answer to this request: jsonrpc "2.0", the same id, and exactly one of `result` (any value, null
+    included) or `error` as an object."""
+    if not isinstance(data, dict) or data.get("jsonrpc") != "2.0":
+        return False
+    answered = data.get("id")
+    if type(answered) is not type(request_id) or answered != request_id:  # true is not 1
+        return False
+    if "error" in data:
+        error = data["error"]
+        return (isinstance(error, dict) and "result" not in data
+                and type(error.get("code")) is int and isinstance(error.get("message"), str))
+    return "result" in data
 
-        return wrapper
-    return decorator
+
+def _reject_constant(name: str) -> None:
+    """`NaN`, `Infinity` and `-Infinity` are not JSON (RFC 8259): a body that holds one is not an answer."""
+    raise ValueError(f"{name} is not a JSON number")
+
+
+def _valid_timeout(timeout: Any) -> bool:
+    """What requests and the socket layer accept before a socket opens: None, a finite number above 0 and not above
+    the largest timeout a socket takes, or exactly a (connect, read) pair of those."""
+    items = timeout if isinstance(timeout, tuple) else (timeout,)
+    return (len(items) == 2 or not isinstance(timeout, tuple)) and all(
+        i is None or (isinstance(i, (int, float)) and not isinstance(i, bool) and 0 < i <= threading.TIMEOUT_MAX) for i in items)
+
+
+def _not_built(error: BaseException) -> 'RequestNotSent':
+    return RequestNotSent(f"Request not sent: it could not be built ({type(error).__name__}: {error})")
+
+
+# Set once the first request of this process is handed to the transport, never cleared: after that point a
+# Ctrl-C may have interrupted a request that reached the server (see request_was_sent).
+_request_handed_to_transport = False
+
+
+def request_was_sent() -> bool:
+    """True once any request of this process (the login included) was handed to the transport."""
+    return _request_handed_to_transport
+
+
+def _sent_request(body: Any) -> Any:
+    """The request as it goes on the wire: the serialized body parsed back, never the live Python object. A JSON object, or None."""
+    try:
+        request = json.loads(body)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return request if isinstance(request, dict) else None
 
 
 class OdooClient:
@@ -260,7 +328,10 @@ class OdooClient:
     JSON-RPC client for interacting with Odoo via high-performance protocol.
 
     Uses persistent HTTP session with connection pooling for optimal performance.
-    Automatically retries on network errors and caches frequently accessed data.
+    Every call is sent once: there is no automatic retry. A failure that provably never left the machine
+    raises RequestNotSent; any other failure after the send raises RequestMayHaveRun (or
+    ServerStillRunningTimeout): the call may have run, check before repeating it. Caches frequently
+    accessed data.
     """
 
     def __init__(
@@ -269,9 +340,10 @@ class OdooClient:
         db: str,
         username: str,
         password: str,
-        timeout: int = 30,
+        timeout: Union[float, Tuple[float, float]] = 30,
         verify_ssl: bool = True,
         readonly: bool = False,
+        profile: Optional[str] = None,
     ):
         """
         Initialize the Odoo JSON-RPC client.
@@ -281,16 +353,32 @@ class OdooClient:
             db: Database name
             username: Login username
             password: Login password
-            timeout: Connection timeout in seconds (default: 30)
+            timeout: Timeout in seconds: one number, or a (connect, read) pair (default: 30)
             verify_ssl: Whether to verify SSL certificates (default: True)
             readonly: If True, block all write operations (default: False)
+            profile: Name of the profile the settings came from, for error messages only
         """
         # Ensure URL has a protocol
-        if not re.match(r"^https?://", url):
+        if not re.match(r"^https?://", url, re.IGNORECASE):
             url = f"https://{url}"
 
         # Remove trailing slash from URL if present
         url = url.rstrip("/")
+
+        # A url with user:password@ would put a credential into every message that repeats the url: refused before
+        # anything is sent, on the plain string (no parser that could disagree with requests about where the
+        # authority ends, or echo the url in its own error), and the message never prints the url. No base url
+        # has an '@' anywhere, so any is refused.
+        where = profile or 'this connection'
+        if '@' in url:
+            raise RequestNotSent(
+                f"Request not sent: the Odoo URL of {where} carries credentials "
+                f"(user:password@host). Remove them from the URL and set the profile's username and password instead."
+            )
+        try:
+            parsed_url = urllib.parse.urlparse(url)
+        except ValueError:  # the parser's message may repeat the url
+            raise RequestNotSent(f"Request not sent: the Odoo URL of {where} is not a valid URL.") from None
 
         self.url = url
         self.db = db
@@ -306,6 +394,11 @@ class OdooClient:
 
         # Create persistent session with connection pooling
         self.session = requests.Session()
+        # Once by construction: nothing in requests may send a request again behind our back. No environment
+        # (proxies, CA bundles, ~/.netrc), no auth handler (Digest resends after a 401), no response hook.
+        self.session.trust_env = False
+        self.session.auth = None
+        self.session.hooks = {'response': []}
 
         # Configure connection pooling (single persistent connection)
         from requests.adapters import HTTPAdapter
@@ -313,9 +406,112 @@ class OdooClient:
         self.session.mount('http://', adapter)
         self.session.mount('https://', adapter)
 
-        # Parse hostname for logging
-        parsed_url = urllib.parse.urlparse(self.url)
         self.hostname = parsed_url.netloc
+
+    def _serialize(self, payload: Dict[str, Any]) -> str:
+        """The request body, serialized once. A failure means nothing left the machine (RequestNotSent): a value JSON cannot carry (NaN)."""
+        try:
+            return json.dumps(payload, allow_nan=False)
+        except (ValueError, TypeError, RecursionError) as e:
+            raise _not_built(e) from e
+
+    def _build(self, body: str) -> 'requests.PreparedRequest':
+        """
+        The prepared POST of the body. An unusable url, a scheme without an adapter, an invalid timeout, or anything
+        that could make requests send it again (an auth handler, a response hook) fails here: RequestNotSent.
+        """
+        try:
+            if self.session.auth is not None or self.session.hooks.get('response'):
+                raise ValueError("the session has an auth handler or a response hook, which can send the request again (a Digest 401 does)")
+            if not _valid_timeout(self.timeout):
+                raise ValueError(f"invalid timeout {self.timeout!r}")
+            prepared = self.session.prepare_request(requests.Request(
+                'POST', f"{self.url}/jsonrpc", data=body, headers={'Content-Type': 'application/json'},
+                auth=None, hooks=None))
+            if prepared.hooks.get('response'):
+                raise ValueError("the request carries a response hook, which can send it again")
+            self.session.get_adapter(prepared.url)
+            return prepared
+        except (ValueError, TypeError, UnicodeError, requests.exceptions.RequestException) as e:
+            raise _not_built(e) from e
+
+    def _still_running(self, body: str) -> 'ServerStillRunningTimeout':
+        request = _sent_request(body)
+        params = request.get("params") if request else None
+        if isinstance(params, dict) and params.get("service") == "common":
+            return ServerStillRunningTimeout(
+                f"No answer from {self.hostname} to the login within {self.timeout}s. The login was sent and may have "
+                f"been processed; it was not sent again. Check the server before you retry."
+            )
+        return ServerStillRunningTimeout(
+            f"No answer from {self.hostname} within {self.timeout}s. The server keeps running this "
+            f"call until it finishes and holds a worker meanwhile; it was not sent again. Do not "
+            f"resend it at once: narrow the query (date window, ids) or raise --timeout."
+        )
+
+    def _transport(self, body: str) -> 'requests.Response':
+        """
+        Send the request once, never again. One prepared request through the session (cookies are kept), no redirect
+        followed. Exit 1 (RequestNotSent) only when the exception chain proves that the connection could not be
+        opened; every other failure is RequestMayHaveRun (exit 4): it may have run. A Ctrl-C stays a
+        KeyboardInterrupt; `request_was_sent()` tells `exec` whether it may have interrupted a request.
+        """
+        prepared = self._build(body)
+        settings = self.session.merge_environment_settings(prepared.url, {}, False, self.verify_ssl, None)
+        global _request_handed_to_transport
+        _request_handed_to_transport = True
+        try:
+            response = self.session.send(prepared, timeout=self.timeout, allow_redirects=False, **settings)
+        except requests.exceptions.ReadTimeout as e:
+            raise self._still_running(body) from e
+        except requests.exceptions.ConnectionError as e:
+            if _is_read_timeout(e):
+                raise self._still_running(body) from e
+            if _never_sent(e):
+                raise RequestNotSent(f"Request not sent: the connection to Odoo could not be opened ({e})") from e
+            raise RequestMayHaveRun(
+                f"The connection broke after the request may have been sent: it may have run on the server. It "
+                f"was sent once and not again. Check the result before you repeat it. ({e})"
+            ) from e
+        except Exception as e:
+            raise RequestMayHaveRun(
+                f"The request failed in a way that does not show whether it reached the server ({type(e).__name__}: "
+                f"{e}): it may have run. It was sent once and not again. Check the result before you repeat it."
+            ) from e
+        # urllib3 1.26 does not enforce the declared Content-Length unless asked to: a body that ended early is
+        # not an answer, even when what arrived parses as JSON.
+        remaining = getattr(getattr(response, 'raw', None), 'length_remaining', None)
+        if isinstance(remaining, int) and remaining > 0:
+            raise RequestMayHaveRun(
+                f"The answer ended {remaining} bytes before the length it declared: it may have run on the server. It "
+                f"was sent once and not again. Check the result before you repeat it."
+            )
+        return response
+
+    def _read_answer(self, response: 'requests.Response', request_id: Any) -> Dict[str, Any]:
+        """The JSON-RPC answer in a response, or RequestMayHaveRun: the request was sent, so it may have run."""
+        status = getattr(response, 'status_code', None)
+        if isinstance(status, int) and 300 <= status < 400:
+            # JSON-RPC never needs a redirect, and following one would send the POST again to another address.
+            location = response.headers.get('Location')
+            raise RequestMayHaveRun(
+                f"{self.hostname} answered HTTP {status} with Location "
+                f"{location!r}. The redirect was not followed and the request was not "
+                f"sent again after this answer; it may have run on the server. Check the result before you repeat it, and fix "
+                f"the url (https, no trailing path, no redirecting proxy)."
+            )
+        try:
+            data = response.json(parse_constant=_reject_constant)
+        except (ValueError, RecursionError):  # not JSON, NaN/Infinity, or nested deeper than the decoder reads
+            data = None
+        if status != 200 or not _is_answer(data, request_id):
+            # An HTML gateway page, a short body, a non-200 status, JSON that is not an answer to this request.
+            raise RequestMayHaveRun(
+                f"HTTP {status}: not a JSON-RPC answer from {self.hostname} (a valid answer is HTTP 200 with "
+                f"jsonrpc 2.0, this request's id, and exactly one of `result` or an `error` object). The request "
+                f"was sent and may have run on the server; it was not sent again after this answer. Check the result before you repeat it."
+            )
+        return data
 
     def connect(self) -> None:
         """
@@ -323,40 +519,31 @@ class OdooClient:
 
         Raises:
             ValueError: If authentication fails (invalid credentials)
-            ConnectionError: If unable to connect to server
+            RequestNotSent: If the connection could not be opened (nothing was sent)
+            RequestMayHaveRun, ServerStillRunningTimeout: If the login was sent and its outcome is unknown
+            ConnectionError: Any other connection failure
         """
+        payload = {
+            "jsonrpc": "2.0",
+            "method": "call",
+            "params": {
+                "service": "common",
+                "method": "login",
+                "args": [self.db, self.username, self.password]
+            },
+            "id": 1
+        }
+        body = self._serialize(payload)
         try:
-            # Prepare JSON-RPC request for login
-            payload = {
-                "jsonrpc": "2.0",
-                "method": "call",
-                "params": {
-                    "service": "common",
-                    "method": "login",
-                    "args": [self.db, self.username, self.password]
-                },
-                "id": 1
-            }
+            response = self._transport(body)
+            data = self._read_answer(response, payload["id"])
 
-            # Send request
-            response = self.session.post(
-                f"{self.url}/jsonrpc",
-                json=payload,
-                timeout=self.timeout,
-                verify=self.verify_ssl
-            )
-
-            # Parse response
-            data = response.json()
-
-            # Check for errors
             if "error" in data:
                 error_info = data.get("error", {})
                 raise ValueError(
                     f"Authentication failed: {error_info.get('message', 'Unknown error')}"
                 )
 
-            # Extract uid from result
             self.uid = data.get("result")
 
             if not self.uid:
@@ -364,6 +551,8 @@ class OdooClient:
 
             logger.info(f"Successfully authenticated with {self.hostname} (uid: {self.uid})")
 
+        except (RequestMayHaveRun, RequestNotSent):
+            raise
         except requests.exceptions.RequestException as e:
             raise ConnectionError(f"Failed to connect to Odoo server: {str(e)}")
 
@@ -427,10 +616,9 @@ class OdooClient:
                 f"with --allow-heavy-query (or {ALLOW_HEAVY_ENV}=1)."
             )
 
-    @retry_on_network_error(max_retries=3, delay=2.0)
     def _jsonrpc_call(self, payload: Dict[str, Any]) -> Any:
         """
-        Execute a JSON-RPC call with automatic retry on network errors.
+        Execute a JSON-RPC call, sent once (no automatic retry).
 
         Args:
             payload: JSON-RPC request payload
@@ -440,33 +628,18 @@ class OdooClient:
 
         Raises:
             ValueError: If Odoo returns an error
-            requests.RequestException: If network error after retries
+            RequestNotSent: If the request could not be built or the connection could not be opened (nothing was sent)
+            RequestMayHaveRun, ServerStillRunningTimeout: If the request was sent and its outcome is unknown; it is
+                never sent again, check the result before repeating it
         """
-        self._check_readonly(payload)
-        self._check_heavy_query(payload)
-        try:
-            response = self.session.post(
-                f"{self.url}/jsonrpc",
-                json=payload,
-                timeout=self.timeout,
-                verify=self.verify_ssl
-            )
-        except requests.exceptions.ConnectionError as e:
-            if not _is_read_timeout(e):
-                raise
-            raise ServerStillRunningTimeout(
-                f"No answer from {self.hostname} within {self.timeout}s. The server keeps running this "
-                f"call until it finishes and holds a worker meanwhile; it was not sent again. Do not "
-                f"resend it at once: narrow the query (date window, ids) or raise --timeout."
-            ) from e
-        except requests.exceptions.ReadTimeout as e:
-            raise ServerStillRunningTimeout(
-                f"No answer from {self.hostname} within {self.timeout}s. The server keeps running this "
-                f"call until it finishes and holds a worker meanwhile; it was not sent again. Do not "
-                f"resend it at once: narrow the query (date window, ids) or raise --timeout."
-            ) from e
-
-        data = response.json()
+        body = self._serialize(payload)
+        request = _sent_request(body)  # what goes on the wire is what is checked, classified and answered
+        if request is None:
+            raise RequestNotSent("Request not sent: a JSON-RPC request is a JSON object")
+        self._check_readonly(request)
+        self._check_heavy_query(request)
+        response = self._transport(body)
+        data = self._read_answer(response, request.get("id"))
 
         # Check for JSON-RPC errors
         if "error" in data:
@@ -847,9 +1020,10 @@ def get_odoo_client(
     db: Optional[str] = None,
     username: Optional[str] = None,
     password: Optional[str] = None,
-    timeout: Optional[int] = None,
+    timeout: Optional[Union[float, Tuple[float, float]]] = None,
     verify_ssl: Optional[bool] = None,
-    readonly: Optional[bool] = None
+    readonly: Optional[bool] = None,
+    profile: Optional[str] = None,
 ) -> OdooClient:
     """
     Get configured Odoo JSON-RPC client instance.
@@ -859,9 +1033,10 @@ def get_odoo_client(
         db: Override database from config
         username: Override username from config
         password: Override password from config
-        timeout: Connection timeout in seconds
+        timeout: Timeout in seconds: one number, or a (connect, read) pair
         verify_ssl: Whether to verify SSL certificates
         readonly: If True, block all write operations
+        profile: Name of the profile the settings came from, for error messages only
 
     Returns:
         Configured OdooClient instance
@@ -898,7 +1073,8 @@ def get_odoo_client(
         password=password,
         timeout=timeout,
         verify_ssl=verify_ssl,
-        readonly=readonly
+        readonly=readonly,
+        profile=profile,
     )
 
     # Connect immediately

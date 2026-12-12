@@ -5,6 +5,76 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-12
+
+**Behaviour change: no automatic retry. Every call is sent once, reads and login included.** 2.2.0 sent a request again
+after a `ConnectionError`, also after the request had left, so a write whose connection broke after it was sent could run
+twice. A failure that provably never left the machine (connection refused, name not resolved, connect timeout, request not
+built) now exits 1 (`RequestNotSent`); everything else after the send is `RequestMayHaveRun`, exit 4: it may have run, check
+the result before repeating it. Read retry comes back in 2.4 with its own design. No flag turns this off.
+
+### Added
+- `odoo-cli --version` prints `odoo-cli <version>` (the version of the package the running process imported) and exits 0. It is eager: no profile, config file or network is read.
+
+### Changed
+- **The exception chain only labels a failure, it never decides a send.** A `ConnectionError` is `RequestNotSent` only when the
+  explicit chain (`args`, `reason`, `__cause__`; never the implicit `__context__`) shows a never-sent marker
+  (urllib3 `NewConnectionError`, `NameResolutionError`, `ConnectTimeoutError`, `requests.ConnectTimeout`) and no sent-side
+  marker (protocol error, read timeout, bad or undecodable body, an `http.client` error), also none a connect failure was
+  chained from, and no response is attached to it. A builtin socket error beneath a never-sent marker is the same refusal and
+  is ignored; the chain is walked by path, so the same error reached beside a marker still counts.
+- **The request is serialized once** (`allow_nan=False`, so a NaN in the params is `RequestNotSent`, exit 1) and sent as one
+  prepared request through the session, so cookies a gateway sets are kept for the next call. An unusable url or a scheme
+  without an adapter fails before sending (`RequestNotSent`). A request that is not a JSON object is refused before sending.
+- **Once by construction: nothing in requests can send a request again, with the stock adapter odoo-cli mounts itself.**
+  The session has no auth handler (a Digest handler resends after a 401) and no response hook; every request is built with
+  `auth=None` and `hooks=None`. A session that was given an auth handler or a response hook is refused before sending
+  (`RequestNotSent`, exit 1); the guard does not cover a caller who mounts an adapter configured to retry POSTs. An invalid
+  timeout (negative, zero, NaN, not a number, or anything but a single number or exactly a `(connect, read)` pair) is refused
+  before sending the same way. `_never_sent` looks for an HTTP response anywhere in the explicit exception chain (`args`,
+  `reason`, `__cause__`; never the implicit `__context__`, where an earlier unrelated answer may sit): one answer means the
+  request reached the server, exit 4.
+- **Proxy and CA settings from the environment are ignored since 2.3.0** (`trust_env = False`): `HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and `~/.netrc` are no longer read. odoo-cli 2.3.0 has no proxy and no CA-bundle setting; a host that needs either is not supported by 2.3.0 (`verify_ssl` only switches certificate checking on or off). There is no new option.
+- **More answers are refused as "may have run".** An `error` member counts as an answer only when it is an object with an integer
+  `code` and a string `message` (Odoo's error answers always carry both). A body that holds `NaN`, `Infinity` or `-Infinity` is
+  not JSON (RFC 8259) and not an answer: a read of a float field that Odoo encodes as NaN now fails with `RequestMayHaveRun`
+  instead of returning it. A body that ends before the `Content-Length` it declared is refused (urllib3 1.26 does not enforce
+  the length unless asked to; urllib3 2 does).
+- **A URL with userinfo (`https://user:password@host`) is refused (exit 1, `RequestNotSent`) before anything is sent.** The
+  check is on the plain string, whatever the case of the scheme (`HTTPS://`), and refuses an `@` anywhere in the URL; a URL the
+  parser rejects gets a fixed message without the URL. The message names the profile and never prints the URL. Move the credentials into the profile's username and password.
+  Raw Odoo error messages stay in the output: they are the error the user needs, and with userinfo URLs refused they carry no
+  credential.
+- **A Ctrl-C after any request of the process was sent is `may_have_run` (exit 4) in `exec`**, the login and the decoding
+  of an answer and the validation of the script included (one guarded region after the login); before the first send it is the ordinary interrupt. The rule is "a send happened in this process"
+  (`request_was_sent()`), not a flag set per call, so a Ctrl-C caught by the script and a later one are both covered.
+  `connect()` keeps `RequestNotSent` and `RequestMayHaveRun` as raised (it no longer turns `RequestNotSent` into a plain
+  `ConnectionError`), so `exec --json` shows the right `error_type` and exit code for the login too.
+- **The timeout check** refuses non-finite values, values above what a socket takes (`threading.TIMEOUT_MAX`) and huge integers
+  (no `OverflowError`) before sending (exit 1). `agent-info` lists exit 4 and states that exit 1 also covers answered Odoo
+  errors and rejected logins, exit 2 only an unknown profile, and exit 3 no longer lists answered Odoo errors.
+- **A redirect is never followed, on any request, and is `RequestMayHaveRun`** (login included; exit 4): JSON-RPC needs none, and
+  following a 307/308 would send the body (a login's credentials, a write) again to another address. A malformed `Location`
+  is the same error.
+- **Whatever cannot be read after the send may have run.** A broken or undecodable body, an error while the response is built,
+  a body that is not JSON, nested deeper than the decoder reads, or not a valid answer to this request raises
+  `RequestMayHaveRun`. A valid answer is HTTP 200 with a JSON object holding `"jsonrpc": "2.0"`, the request's `id` (same
+  type: `true` is not `1`) and exactly one of `result` (any value, `null` included) or `error` as an object. A body that looks
+  like an answer on another status (a 502 with `result`), the wrong id, `"error": null` and `result` together with `error`
+  are not answers. Login goes through the same check.
+- **A read timeout is `ServerStillRunningTimeout`, also for the login** (exit 4): the server keeps running the call and holds
+  a worker until it finishes.
+- **`odoo-cli exec --json` reports `RequestMayHaveRun` and `ServerStillRunningTimeout` as `error_type: "may_have_run"`
+  with exit code 4** (until now `execution`, exit 1, like any script failure). The answer is wrapped as before:
+  `{"success": true, "data": {"success": false, "error_type": "may_have_run", ...}}`. Exit codes of `exec`: 0 success; 1
+  script failure, a request that provably never left (`RequestNotSent`), and a connection failure or rejected credentials
+  before the script runs (`connection`); 2 an unknown profile (`profile_not_found`, before any connection); 3 an operation
+  refused (e.g. `env` used in a script); 4 may have run (a login that was sent included).
+
+### Removed
+- The automatic retry of 2.2.0 (3 attempts, 2 s apart) and with it the read allowlist that an interim 2.3.0 design used.
+
 ## [2.2.0] - 2026-11-18
 
 Production showed waits of a minute and more for warehouse users (barcode app) while each request
