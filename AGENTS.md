@@ -53,7 +53,7 @@ a warehouse scanner then waits for a free worker (18.11.2026: waits of a minute 
 - **No heavy searches between 05 and 10 UTC** (picking hours).
 - On production the client refuses the first two before sending them (`HeavyQueryRefused`). The
   global flag `--allow-heavy-query` (or `ODOO_CLI_ALLOW_HEAVY_QUERY=1`) runs one on purpose.
-- A timeout is not retried (`ServerStillRunningTimeout`): the server is still running the call. A connection that broke after sending is not either (`RequestMayHaveRun`): check the result before repeating a write. Do
+- A read timeout is not retried (`ServerStillRunningTimeout`): the server is still running the call (a connect timeout is retried: nothing was sent). A connection that broke after sending is not either (`RequestMayHaveRun`): check the result before repeating a write. A truncated or undecodable answer, and a 3xx answer (redirects are never followed), raise it too. `exec --json` reports it as `error_type: may_have_run` with exit code 4 (0 success, 1 connection or script failure, 2 auth, 3 operation). Do
   not resend it at once; narrow it or raise `--timeout`.
 
 ## Client API

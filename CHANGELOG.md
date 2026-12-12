@@ -17,7 +17,18 @@ connection error. Changes behaviour on purpose.
   `ConnectionError` -- aborted, reset, remote disconnected, protocol error, or one without a known
   reason -- fails at once with `RequestMayHaveRun` (a `requests.ConnectionError`): the request may
   have run on the server, it was not sent again, check the result before repeating it. A chain that
-  holds both a connect failure and a sent-side error counts as sent. No flag turns this off.
+  holds both a connect failure and a sent-side error counts as sent. No flag turns this off. The chain is
+  read along `args`, `reason` and the explicit `__cause__` only, never the implicit `__context__` (an
+  earlier handled error says nothing about this request), and a never-sent marker ends its branch: urllib3
+  chains `NewConnectionError` from the socket's `ConnectionRefusedError`, which is the same refusal and is retried.
+- **A redirect is never followed.** JSON-RPC needs none, and following a 307/308 would send the POST again
+  to another address. Every POST is sent with `allow_redirects=False`; a 3xx answer raises `RequestMayHaveRun`
+  naming the status and the `Location`, and says the redirect was not followed and the request may have run.
+- **A truncated or undecodable answer raises `RequestMayHaveRun`** (`ChunkedEncodingError`,
+  `ContentDecodingError`): the request was sent and may have run.
+- **`odoo-cli exec --json` reports `RequestMayHaveRun` as `error_type: "may_have_run"` with exit code 4**
+  (until now `execution`, exit 1, like any script failure). Existing codes: 0 success, 1 connection or script
+  failure, 2 auth, 3 operation; 4 is new.
 
 ## [2.2.0] - 2026-11-18
 

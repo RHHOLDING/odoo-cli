@@ -15,8 +15,12 @@ from typing import Optional, Tuple, List
 from datetime import datetime, date, timedelta
 from pprint import pprint
 
+from odoo_cli.client import RequestMayHaveRun
 from odoo_cli.models.context import CliContext
 from odoo_cli.utils.output import output_json, output_error
+
+# Exit codes: 0 success, 1 connection or script failure, 2 auth, 3 operation; 4 a request that may have run.
+EXIT_MAY_HAVE_RUN = 4
 
 
 # Patterns that indicate Odoo server-side `env` usage (not available in JSON-RPC)
@@ -257,16 +261,19 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
 
     except Exception as e:
         stderr_output = stderr_capture.getvalue()
+        # A request that may have run is no ordinary script failure: its own type and exit code, so a caller
+        # need not read the message to learn that the write may have happened.
+        may_have_run = isinstance(e, RequestMayHaveRun)
 
         if json_mode:
             output_json({
                 "success": False,
                 "error": str(e),
-                "error_type": "execution",
+                "error_type": "may_have_run" if may_have_run else "execution",
                 "stderr": stderr_output if stderr_output else None,
             })
         else:
             click.echo(f"Execution error: {e}", err=True)
             if stderr_output:
                 click.echo(stderr_output, err=True)
-        sys.exit(1)
+        sys.exit(EXIT_MAY_HAVE_RUN if may_have_run else 1)

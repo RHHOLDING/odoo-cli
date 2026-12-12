@@ -228,6 +228,11 @@ def _never_sent(exc: BaseException) -> bool:
     (refused, name not resolved, connect timeout) and nothing in the error chain says it was on the wire.
     An aborted, reset or closed connection, a protocol error, or an error without a known reason may have
     run on the server.
+
+    The chain is walked along the links requests and urllib3 set on purpose: the exception's `args`, its
+    `reason` and its explicit `__cause__` (`raise ... from`) -- never the implicit `__context__`, which only
+    says another error was being handled when this one was raised. A never-sent marker ends its branch: urllib3
+    chains `NewConnectionError` from the socket error (`ConnectionRefusedError`), which is the same refusal.
     """
     import http.client
     from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ProtocolError, ReadTimeoutError, ResponseError
@@ -237,14 +242,21 @@ def _never_sent(exc: BaseException) -> bool:
         NameResolutionError = NewConnectionError
     unsent = (NewConnectionError, NameResolutionError, ConnectTimeoutError, requests.exceptions.ConnectTimeout)
     sent = (ProtocolError, ReadTimeoutError, ResponseError, http.client.HTTPException, ConnectionError, EOFError)
-    chain, stack = [], [exc]
+    seen, stack = [], [exc]
+    found_unsent = found_sent = False
     while stack:
         current = stack.pop()
-        if isinstance(current, BaseException) and not any(current is c for c in chain):
-            chain.append(current)
-            stack.extend(current.args)
-            stack.extend(x for x in (getattr(current, 'reason', None), current.__cause__, current.__context__) if x is not None)
-    return any(isinstance(c, unsent) for c in chain) and not any(isinstance(c, sent) for c in chain)
+        if not isinstance(current, BaseException) or any(current is c for c in seen):
+            continue
+        seen.append(current)
+        if isinstance(current, unsent):
+            found_unsent = True
+            continue
+        if isinstance(current, sent):
+            found_sent = True
+        stack.extend(current.args)
+        stack.extend(x for x in (getattr(current, 'reason', None), current.__cause__) if x is not None)
+    return found_unsent and not found_sent
 
 
 def retry_on_network_error(max_retries: int = 3, delay: float = 2.0):
@@ -488,8 +500,14 @@ class OdooClient:
                 f"{self.url}/jsonrpc",
                 json=payload,
                 timeout=self.timeout,
-                verify=self.verify_ssl
+                verify=self.verify_ssl,
+                allow_redirects=False,
             )
+        except (requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError) as e:
+            raise RequestMayHaveRun(
+                f"The answer broke after the request was sent: it may have run on the server, and it was "
+                f"not sent again. Check the result before you repeat it. ({e})"
+            ) from e
         except requests.exceptions.ConnectionError as e:
             if not _is_read_timeout(e):
                 raise
@@ -504,6 +522,16 @@ class OdooClient:
                 f"call until it finishes and holds a worker meanwhile; it was not sent again. Do not "
                 f"resend it at once: narrow the query (date window, ids) or raise --timeout."
             ) from e
+
+        status = getattr(response, 'status_code', None)
+        if isinstance(status, int) and 300 <= status < 400:
+            # JSON-RPC never needs a redirect, and following one would send the POST again to another address.
+            raise RequestMayHaveRun(
+                f"{self.hostname} answered HTTP {status} with Location "
+                f"{response.headers.get('Location')!r}. The redirect was not followed and the request was not "
+                f"sent again; it may have run on the server. Check the result before you repeat it, and fix "
+                f"the url (https, no trailing path, no redirecting proxy)."
+            )
 
         data = response.json()
 
