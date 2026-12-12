@@ -15,12 +15,14 @@ from typing import Optional, Tuple, List
 from datetime import datetime, date, timedelta
 from pprint import pprint
 
-from odoo_cli.client import MAY_HAVE_RUN_ERRORS
+from odoo_cli.client import MAY_HAVE_RUN_ERRORS, request_was_sent
 from odoo_cli.models.context import CliContext
 from odoo_cli.utils.output import output_json, output_error
 
 # Exit codes: 0 success, 1 connection or script failure, 2 auth, 3 operation; 4 a request that may have run.
 EXIT_MAY_HAVE_RUN = 4
+INTERRUPTED_MESSAGE = ("Interrupted after a request was sent to Odoo: it may have run on the server and was not "
+                       "sent again. Check the result before you repeat it.")
 
 
 # Patterns that indicate Odoo server-side `env` usage (not available in JSON-RPC)
@@ -157,9 +159,13 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
     # Get authenticated client
     try:
         client = ctx.client
-    except Exception as e:
+    except (Exception, KeyboardInterrupt) as e:
         # A login whose answer never came was sent and may have been processed: the same exit 4 as any request.
-        may_have_run = isinstance(e, MAY_HAVE_RUN_ERRORS)
+        if isinstance(e, KeyboardInterrupt) and not request_was_sent():
+            raise
+        may_have_run = isinstance(e, (KeyboardInterrupt, *MAY_HAVE_RUN_ERRORS))
+        if isinstance(e, KeyboardInterrupt):
+            e = INTERRUPTED_MESSAGE
         if json_mode:
             output_json({
                 "success": False,
@@ -262,18 +268,17 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
                 pprint(exec_result)
 
     except (Exception, KeyboardInterrupt) as e:
-        # Ctrl-C while a request was on its way: it may have run. Any other interrupt (no request in flight) is the
-        # ordinary one.
+        # Ctrl-C after a request of this process was sent (any call, the login too): it may have run. Before any
+        # send it is the ordinary interrupt.
         interrupted = isinstance(e, KeyboardInterrupt)
-        if interrupted and not getattr(client, 'interrupted_in_flight', False):
+        if interrupted and not request_was_sent():
             raise
         stderr_output = stderr_capture.getvalue()
         # A request that may have run is no ordinary script failure: its own type and exit code, so a caller
         # need not read the message to learn that the write may have happened.
         may_have_run = interrupted or isinstance(e, MAY_HAVE_RUN_ERRORS)
         if interrupted:
-            e = ("Interrupted while a request was on its way to Odoo: it may have run on the server and was not "
-                 "sent again. Check the result before you repeat it.")
+            e = INTERRUPTED_MESSAGE
 
         if json_mode:
             output_json({

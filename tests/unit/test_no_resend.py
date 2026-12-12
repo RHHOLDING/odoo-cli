@@ -754,32 +754,41 @@ def test_the_socket_layer_takes_what_the_validator_takes_and_refuses_what_it_ref
             sock.settimeout(1e30)
 
 
-def test_the_url_userinfo_never_appears_in_hostname_or_a_message(monkeypatch):
-    url = "https://api_user:s3cretpw@example.com"
-    client, adapter = adapter_client([(502, {}, b"<html>bad gateway</html>"),
-                                      (307, {"Location": "https://api_user:s3cretpw@elsewhere.example/x"}, b"")], monkeypatch, url=url)
-    client.uid = 2
-    assert client.hostname == "example.com"
-    with pytest.raises(RequestMayHaveRun) as raised:
-        client.execute("res.partner", "write", [[1], {"name": "x"}])
-    assert "s3cretpw" not in str(raised.value) and "api_user" not in str(raised.value)
-    with pytest.raises(RequestMayHaveRun) as raised:
-        client.execute("res.partner", "write", [[1], {"name": "x"}])
-    assert "s3cretpw" not in str(raised.value) and "api_user" not in str(raised.value)
-    client.url = "https://api_user:s3cretpw@example.com:badport"
+@pytest.mark.parametrize("url", ["https://api_user:s3cretpw@example.com", "https://tok@example.com/", "api_user:s3cretpw@example.com"])
+def test_a_url_with_userinfo_is_refused_before_any_send_and_the_message_never_prints_it(url, monkeypatch):
+    sent = []
+    monkeypatch.setattr(requests.Session, "send", lambda self, *a, **k: sent.append(a))
     with pytest.raises(client_module.RequestNotSent) as raised:
-        client.execute("res.partner", "write", [[1], {"name": "x"}])
-    assert "s3cretpw" not in str(raised.value)
-    client2, _ = adapter_client([], monkeypatch, url=url)
+        OdooClient(url=url, db="demo", username="u", password="x", profile="prod-a")
+    message = str(raised.value)
+    assert "prod-a" in message and "s3cretpw" not in message and "api_user" not in message and "tok@" not in message
+    assert sent == []
 
-    def refuse(request, **kwargs):
-        raise requests.exceptions.ConnectionError(f"HTTPSConnectionPool(host='example.com'): {url}/jsonrpc")
 
-    client2.session.get_adapter = lambda u: SimpleNamespace(send=refuse)
-    client2.uid = 2
-    with pytest.raises(RequestMayHaveRun) as raised:
-        client2.execute("res.partner", "write", [[1], {"name": "x"}])
-    assert "s3cretpw" not in str(raised.value) and "api_user" not in str(raised.value)
+def test_exec_refuses_a_profile_url_with_userinfo_exit_1_zero_sends(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+    from odoo_cli.models.context import CliContext
+    from rich.console import Console
+
+    sent = []
+    monkeypatch.setattr(requests.Session, "send", lambda self, *a, **k: sent.append(a))
+    ctx = CliContext(config={"url": "https://api_user:s3cretpw@example.com", "db": "d", "username": "u", "password": "p",
+                             "_profile": "prod-a"}, json_mode=True, console=Console())
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "print(1)"], obj=ctx)
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "connection"
+    assert "prod-a" in result.output and "s3cretpw" not in result.output and "api_user" not in result.output
+    assert sent == []
+
+
+@pytest.mark.parametrize("timeout", [10**400, -(10**400), (3, 10**400)])
+def test_a_huge_int_timeout_is_request_not_sent_not_an_overflow_error(timeout, monkeypatch):
+    client, calls = make_client([], monkeypatch)
+    client.timeout = timeout
+    with pytest.raises(client_module.RequestNotSent):
+        client.execute("res.partner", "search_count", [[]])
+    assert calls == []
 
 
 def test_connect_keeps_request_not_sent_and_exec_json_shows_its_error_type_and_exit_1(monkeypatch):
@@ -815,6 +824,8 @@ def test_agent_info_lists_exit_code_4_and_the_partial_script_warning():
     codes = json.loads(result.output)["error_handling"]["exit_codes"]
     assert "may_have_run" in codes["4"] and "NOT sent again" in codes["4"]
     assert "writes the script made before it stand" in codes["1"]
+    assert "answered Odoo error" in codes["1"] and "rejected login" in codes["1"]
+    assert "answered" not in codes["2"] and "Unknown profile" in codes["2"]
 
 
 def test_ctrl_c_while_a_request_is_in_flight_is_reported_as_may_have_run_exit_4(monkeypatch):
@@ -824,7 +835,7 @@ def test_ctrl_c_while_a_request_is_in_flight_is_reported_as_may_have_run_exit_4(
     client, calls = make_client([KeyboardInterrupt()], monkeypatch)
     with pytest.raises(KeyboardInterrupt):
         client.execute("res.partner", "write", [[1], {"name": "x"}])
-    assert client.interrupted_in_flight is True
+    assert client_module.request_was_sent() is True
     client, calls = make_client([KeyboardInterrupt()], monkeypatch)
     result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'name': 'x'}])"],
                                 obj=SimpleNamespace(client=client, json_mode=True))
@@ -861,3 +872,74 @@ def test_a_body_that_ends_before_its_declared_length_is_not_an_answer(monkeypatc
     with pytest.raises(RequestMayHaveRun, match="ended 40 bytes before"):
         client.execute("res.partner", "write", [[1], {"name": "x"}])
     assert len(adapter.sent) == 1
+
+
+@pytest.fixture(autouse=True)
+def _no_send_yet(monkeypatch):
+    """Each test starts as a fresh process: nothing was sent yet."""
+    monkeypatch.setattr(client_module, "_request_handed_to_transport", False)
+
+
+class LoginCtx:
+    """A context whose client login is interrupted by Ctrl-C while the POST is on its way."""
+    json_mode = True
+
+    def __init__(self, client):
+        self._client = client
+
+    @property
+    def client(self):
+        self._client.connect()
+        return self._client
+
+
+def test_ctrl_c_during_the_login_post_is_may_have_run_exit_4(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, calls = make_client([KeyboardInterrupt()], monkeypatch)
+    client.uid = None
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "print(1)"], obj=LoginCtx(client))
+    assert result.exit_code == 4, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "may_have_run"
+    assert len(calls) == 1
+
+
+def test_ctrl_c_while_a_write_answer_is_decoded_is_may_have_run_exit_4(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    class Interrupting(FakeResponse):
+        def json(self, **kwargs):
+            raise KeyboardInterrupt()
+
+    client, calls = make_client([Interrupting()], monkeypatch)
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'name': 'x'}])"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 4, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "may_have_run"
+    assert len(calls) == 1
+
+
+def test_a_caught_ctrl_c_then_a_later_one_in_the_script_is_still_may_have_run(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, calls = make_client([KeyboardInterrupt()], monkeypatch)
+    code = ("try:\n    client.execute('res.partner', 'write', [[1], {'name': 'x'}])\nexcept KeyboardInterrupt:\n    pass\n"
+            "raise KeyboardInterrupt()")
+    result = CliRunner().invoke(exec_code, ["--json", "-c", code], obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 4, result.output
+    assert len(calls) == 1
+
+
+def test_ctrl_c_before_any_send_is_the_ordinary_interrupt(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, calls = make_client([], monkeypatch)
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "raise KeyboardInterrupt()"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    # click may turn the interrupt into Abort (exit 1) or let it through; either way it is not exit 4
+    assert result.exit_code != 4 and "may_have_run" not in result.output, result.output
+    assert calls == []

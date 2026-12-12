@@ -266,10 +266,10 @@ def agent_info(ctx, output_json: bool):
         "error_handling": {
             "exit_codes": {
                 "0": "Success",
-                "1": "Connection or script failure; a request that provably never left the machine (error_type execution/connection). The failing call did not run, but writes the script made before it stand: check before rerunning a script",
-                "2": "Authentication error / unknown profile",
+                "1": "Script or connection failure, an answered Odoo error, a rejected login, or a request that provably never left the machine (error_type execution/connection). A failing call that was not sent did not run, but writes the script made before it stand: check before rerunning a script",
+                "2": "Unknown profile (--profile or ODOO_PROFILE names none)",
                 "3": "Operation error (validation, Odoo error, deprecated command)",
-                "4": "May have run (error_type may_have_run): the request was sent and its outcome is unknown (connection broke, read timeout, redirect, invalid answer, Ctrl-C in flight). It was NOT sent again. Check the result in Odoo before repeating it",
+                "4": "May have run (error_type may_have_run): the request was sent and its outcome is unknown (connection broke, read timeout, redirect, invalid answer, Ctrl-C after any request was sent). It was NOT sent again. Check the result in Odoo before repeating it",
             },
             "common_errors": {
                 "env_not_available": {

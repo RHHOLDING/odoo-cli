@@ -298,12 +298,21 @@ def _valid_timeout(timeout: Any) -> bool:
     the largest timeout a socket takes, or exactly a (connect, read) pair of those."""
     items = timeout if isinstance(timeout, tuple) else (timeout,)
     return (len(items) == 2 or not isinstance(timeout, tuple)) and all(
-        i is None or (isinstance(i, (int, float)) and not isinstance(i, bool) and math.isfinite(i)
-                      and 0 < i <= threading.TIMEOUT_MAX) for i in items)
+        i is None or (isinstance(i, (int, float)) and not isinstance(i, bool) and 0 < i <= threading.TIMEOUT_MAX) for i in items)
 
 
-def _not_built(error: BaseException, redact=str) -> 'RequestNotSent':
-    return RequestNotSent(redact(f"Request not sent: it could not be built ({type(error).__name__}: {error})"))
+def _not_built(error: BaseException) -> 'RequestNotSent':
+    return RequestNotSent(f"Request not sent: it could not be built ({type(error).__name__}: {error})")
+
+
+# Set once the first request of this process is handed to the transport, never cleared: after that point a
+# Ctrl-C may have interrupted a request that reached the server (see request_was_sent).
+_request_handed_to_transport = False
+
+
+def request_was_sent() -> bool:
+    """True once any request of this process (the login included) was handed to the transport."""
+    return _request_handed_to_transport
 
 
 def _sent_request(body: Any) -> Any:
@@ -335,6 +344,7 @@ class OdooClient:
         timeout: Union[float, Tuple[float, float]] = 30,
         verify_ssl: bool = True,
         readonly: bool = False,
+        profile: Optional[str] = None,
     ):
         """
         Initialize the Odoo JSON-RPC client.
@@ -347,6 +357,7 @@ class OdooClient:
             timeout: Timeout in seconds: one number, or a (connect, read) pair (default: 30)
             verify_ssl: Whether to verify SSL certificates (default: True)
             readonly: If True, block all write operations (default: False)
+            profile: Name of the profile the settings came from, for error messages only
         """
         # Ensure URL has a protocol
         if not re.match(r"^https?://", url):
@@ -354,6 +365,15 @@ class OdooClient:
 
         # Remove trailing slash from URL if present
         url = url.rstrip("/")
+
+        # A url with user:password@ would put a credential into every message that repeats the url: refused
+        # before anything is sent, and the message never prints it.
+        parsed_url = urllib.parse.urlparse(url)
+        if '@' in parsed_url.netloc:
+            raise RequestNotSent(
+                f"Request not sent: the Odoo URL of {profile or 'this connection'} carries credentials "
+                f"(user:password@host). Remove them from the URL and set the profile's username and password instead."
+            )
 
         self.url = url
         self.db = db
@@ -381,19 +401,7 @@ class OdooClient:
         self.session.mount('http://', adapter)
         self.session.mount('https://', adapter)
 
-        # Parse hostname for logging: never the userinfo (user:password@) of the url
-        parsed_url = urllib.parse.urlparse(self.url)
-        userinfo, _, self.hostname = parsed_url.netloc.rpartition('@')
-        self._secrets = sorted({x for u in (userinfo, urllib.parse.unquote(userinfo)) for x in (u, *u.split(':')) if x},
-                               key=len, reverse=True)
-        # Set when a Ctrl-C arrives while a request is on its way: the call may have run
-        self.interrupted_in_flight = False
-
-    def _redact(self, text: str) -> str:
-        """The text without the url's userinfo (user and password), wherever an exception message repeats it."""
-        for secret in self._secrets:
-            text = text.replace(secret, '***')
-        return text
+        self.hostname = parsed_url.netloc
 
     def _serialize(self, payload: Dict[str, Any]) -> str:
         """The request body, serialized once. A failure means nothing left the machine (RequestNotSent): a value JSON cannot carry (NaN)."""
@@ -420,7 +428,7 @@ class OdooClient:
             self.session.get_adapter(prepared.url)
             return prepared
         except (ValueError, TypeError, UnicodeError, requests.exceptions.RequestException) as e:
-            raise _not_built(e, self._redact) from e
+            raise _not_built(e) from e
 
     def _still_running(self, body: str) -> 'ServerStillRunningTimeout':
         request = _sent_request(body)
@@ -440,34 +448,31 @@ class OdooClient:
         """
         Send the request once, never again. One prepared request through the session (cookies are kept), no redirect
         followed. Exit 1 (RequestNotSent) only when the exception chain proves that the connection could not be
-        opened; every other failure is RequestMayHaveRun (exit 4): it may have run. A Ctrl-C while the request is on
-        its way stays a KeyboardInterrupt, but marks the client (`interrupted_in_flight`) so `exec` reports it as
-        may_have_run.
+        opened; every other failure is RequestMayHaveRun (exit 4): it may have run. A Ctrl-C stays a
+        KeyboardInterrupt; `request_was_sent()` tells `exec` whether it may have interrupted a request.
         """
         prepared = self._build(body)
         settings = self.session.merge_environment_settings(prepared.url, {}, False, self.verify_ssl, None)
-        self.interrupted_in_flight = False
+        global _request_handed_to_transport
+        _request_handed_to_transport = True
         try:
             response = self.session.send(prepared, timeout=self.timeout, allow_redirects=False, **settings)
-        except KeyboardInterrupt:
-            self.interrupted_in_flight = True
-            raise
         except requests.exceptions.ReadTimeout as e:
             raise self._still_running(body) from e
         except requests.exceptions.ConnectionError as e:
             if _is_read_timeout(e):
                 raise self._still_running(body) from e
             if _never_sent(e):
-                raise RequestNotSent(self._redact(f"Request not sent: the connection to Odoo could not be opened ({e})")) from e
-            raise RequestMayHaveRun(self._redact(
+                raise RequestNotSent(f"Request not sent: the connection to Odoo could not be opened ({e})") from e
+            raise RequestMayHaveRun(
                 f"The connection broke after the request may have been sent: it may have run on the server. It "
                 f"was sent once and not again. Check the result before you repeat it. ({e})"
-            )) from e
+            ) from e
         except Exception as e:
-            raise RequestMayHaveRun(self._redact(
+            raise RequestMayHaveRun(
                 f"The request failed in a way that does not show whether it reached the server ({type(e).__name__}: "
                 f"{e}): it may have run. It was sent once and not again. Check the result before you repeat it."
-            )) from e
+            ) from e
         # urllib3 1.26 does not enforce the declared Content-Length unless asked to: a body that ended early is
         # not an answer, even when what arrived parses as JSON.
         remaining = getattr(getattr(response, 'raw', None), 'length_remaining', None)
@@ -484,7 +489,6 @@ class OdooClient:
         if isinstance(status, int) and 300 <= status < 400:
             # JSON-RPC never needs a redirect, and following one would send the POST again to another address.
             location = response.headers.get('Location')
-            location = self._redact(location) if location else location
             raise RequestMayHaveRun(
                 f"{self.hostname} answered HTTP {status} with Location "
                 f"{location!r}. The redirect was not followed and the request was not "
@@ -1013,7 +1017,8 @@ def get_odoo_client(
     password: Optional[str] = None,
     timeout: Optional[Union[float, Tuple[float, float]]] = None,
     verify_ssl: Optional[bool] = None,
-    readonly: Optional[bool] = None
+    readonly: Optional[bool] = None,
+    profile: Optional[str] = None,
 ) -> OdooClient:
     """
     Get configured Odoo JSON-RPC client instance.
@@ -1026,6 +1031,7 @@ def get_odoo_client(
         timeout: Timeout in seconds: one number, or a (connect, read) pair
         verify_ssl: Whether to verify SSL certificates
         readonly: If True, block all write operations
+        profile: Name of the profile the settings came from, for error messages only
 
     Returns:
         Configured OdooClient instance
@@ -1062,7 +1068,8 @@ def get_odoo_client(
         password=password,
         timeout=timeout,
         verify_ssl=verify_ssl,
-        readonly=readonly
+        readonly=readonly,
+        profile=profile,
     )
 
     # Connect immediately

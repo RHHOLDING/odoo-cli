@@ -41,12 +41,18 @@ the result before repeating it. Read retry comes back in 2.4 with its own design
   not JSON (RFC 8259) and not an answer: a read of a float field that Odoo encodes as NaN now fails with `RequestMayHaveRun`
   instead of returning it. A body that ends before the `Content-Length` it declared is refused (urllib3 1.26 does not enforce
   the length unless asked to; urllib3 2 does).
-- **A Ctrl-C while a request is on its way is reported as `may_have_run` (exit 4) by `exec`**, not as an ordinary interrupt:
-  the call may have run. An interrupt with no request in flight is unchanged. The client sets `interrupted_in_flight`.
-- **The url's userinfo (`user:password@`) never appears in a message or in `hostname`.** The timeout check also refuses
-  non-finite values and values above what a socket takes (`threading.TIMEOUT_MAX`), before sending (exit 1). `connect()` keeps
-  `RequestNotSent` and `RequestMayHaveRun` as raised (it no longer turns `RequestNotSent` into a plain `ConnectionError`),
-  so `exec --json` shows the right `error_type` and exit code for the login too. `agent-info` lists exit 4.
+- **A URL with userinfo (`https://user:password@host`) is refused (exit 1, `RequestNotSent`) before anything is sent.** The
+  message names the profile and never prints the URL. Move the credentials into the profile's username and password.
+  Raw Odoo error messages stay in the output: they are the error the user needs, and with userinfo URLs refused they carry no
+  credential.
+- **A Ctrl-C after any request of the process was sent is `may_have_run` (exit 4) in `exec`**, the login and the decoding
+  of an answer included; before the first send it is the ordinary interrupt. The rule is "a send happened in this process"
+  (`request_was_sent()`), not a flag set per call, so a Ctrl-C caught by the script and a later one are both covered.
+  `connect()` keeps `RequestNotSent` and `RequestMayHaveRun` as raised (it no longer turns `RequestNotSent` into a plain
+  `ConnectionError`), so `exec --json` shows the right `error_type` and exit code for the login too.
+- **The timeout check** refuses non-finite values, values above what a socket takes (`threading.TIMEOUT_MAX`) and huge integers
+  (no `OverflowError`) before sending (exit 1). `agent-info` lists exit 4 and states that exit 1 also covers answered Odoo
+  errors and rejected logins, and exit 2 only an unknown profile.
 - **A redirect is never followed, on any request, and is `RequestMayHaveRun`** (login included; exit 4): JSON-RPC needs none, and
   following a 307/308 would send the body (a login's credentials, a write) again to another address. A malformed `Location`
   is the same error.
