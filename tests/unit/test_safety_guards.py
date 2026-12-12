@@ -14,10 +14,10 @@ from odoo_cli.client import OdooClient
 from odoo_cli.config import ProfileNotFoundError, load_config
 
 
-def _decode(data, json=None):
-    """The request body the client posts, as the dict it was built from."""
+def _decode(body):
+    """The request body the client sends, as the dict it was built from."""
     import json as _json
-    return _json.loads(data) if data is not None else json
+    return _json.loads(body)
 
 
 class FakeResponse:
@@ -33,12 +33,12 @@ def readonly_client(readonly=True):
     client.uid = 2  # connected
     calls = []
 
-    def post(url, data=None, json=None, **kwargs):
-        json = _decode(data, json)
+    def post(prepared, **kwargs):
+        json = _decode(prepared.body)
         calls.append(json["params"]["args"][4])
         return FakeResponse()
 
-    client.session.post = post
+    client.session.send = post
     return client, calls
 
 
@@ -81,7 +81,7 @@ class TestReadonlyGuard:
                 "params": {"service": "db", "method": "drop", "args": ["master", "demo"]}}
         with pytest.raises(PermissionError, match="db.drop"):
             client._jsonrpc_call(drop)
-        client.session.post = lambda url, data=None, json=None, **kw: calls.append(_decode(data, json)["params"]["method"]) or FakeResponse()
+        client.session.send = lambda prepared, **kw: calls.append(_decode(prepared.body)["params"]["method"]) or FakeResponse()
         client._jsonrpc_call({**drop, "params": {"service": "db", "method": "list", "args": []}})
         assert calls == ["list"]
 

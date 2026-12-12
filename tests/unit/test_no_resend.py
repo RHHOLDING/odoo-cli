@@ -18,10 +18,10 @@ import odoo_cli.client as client_module
 from odoo_cli.client import OdooClient, RequestMayHaveRun
 
 
-def _decode(data, json=None):
-    """The request body the client posts, as the dict it was built from."""
+def _decode(body):
+    """The request body the client sends, as the dict it was built from."""
     import json as _json
-    return _json.loads(data) if data is not None else json
+    return _json.loads(body)
 
 
 class FakeResponse:
@@ -49,8 +49,8 @@ def make_client(raises, monkeypatch):
     errors = list(raises)
     client.posted = posted
 
-    def post(url, data=None, json=None, **kwargs):
-        json = _decode(data, json)
+    def post(prepared, **kwargs):
+        json = _decode(prepared.body)
         calls.append(json)
         posted.append(kwargs)
         if errors:
@@ -60,7 +60,7 @@ def make_client(raises, monkeypatch):
             raise error
         return FakeResponse()
 
-    client.session.post = post
+    client.session.send = post
     monkeypatch.setattr(client_module.time, "sleep", lambda _s: None)
     return client, calls
 
@@ -376,7 +376,7 @@ def test_a_login_read_timeout_exits_4(monkeypatch):
     client, _ = adapter_client([], monkeypatch)
     def timeout(*a, **k):
         raise requests.exceptions.ReadTimeout("read timed out")
-    client.session.post = timeout
+    client.session.send = timeout
     with pytest.raises(client_module.ServerStillRunningTimeout):
         client.connect()
 
@@ -529,3 +529,111 @@ def test_a_walker_node_reached_below_and_beside_a_never_sent_marker_is_judged_pe
     error = requests.exceptions.ConnectionError(shared, MaxRetryError(None, "/jsonrpc", marker))  # and beside it: sent
     assert client_module._never_sent(error) is False
     assert any(node is shared and not beneath for node, beneath in client_module._explicit_chain(error))
+
+
+def write_payload(client, model_method="write"):
+    return {"jsonrpc": "2.0", "method": "call", "id": 1, "params": {
+        "service": "object", "method": "execute_kw",
+        "args": [client.db, 2, "x", "res.partner", model_method, [[1], {"name": "x"}], {}]}}
+
+
+def test_a_payload_changed_after_the_first_failed_read_is_sent_unchanged_every_attempt(monkeypatch):
+    client, calls = make_client([reset(), reset()], monkeypatch)
+    payload = write_payload(client, "search")
+    send = client.session.send
+
+    def mutating(prepared, **kwargs):
+        try:
+            return send(prepared, **kwargs)
+        finally:
+            payload["params"]["args"][4] = "write"  # the live object changes after each attempt
+
+    client.session.send = mutating
+    assert client._jsonrpc_call(payload) == [7]
+    assert [c["params"]["args"][4] for c in calls] == ["search", "search", "search"]
+
+
+def test_a_method_that_compares_as_a_read_but_serializes_as_a_write_is_sent_once(monkeypatch):
+    class Liar(str):
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return hash("search")
+
+    client, calls = make_client([reset(), reset(), reset()], monkeypatch)
+    with pytest.raises(RequestMayHaveRun):
+        client._jsonrpc_call(write_payload(client, Liar("write")))
+    assert [c["params"]["args"][4] for c in calls] == ["write"]
+
+
+def test_an_args_mapping_with_the_key_4_is_a_write_not_a_read(monkeypatch):
+    client, calls = make_client([reset(), reset(), reset()], monkeypatch)
+    payload = {"jsonrpc": "2.0", "method": "call", "id": 1,
+               "params": {"service": "object", "method": "execute_kw", "args": {4: "search"}}}
+    with pytest.raises(RequestMayHaveRun):
+        client._jsonrpc_call(payload)
+    assert len(calls) == 1
+
+
+def test_a_307_on_a_read_is_sent_once_and_names_the_status(monkeypatch):
+    client, adapter = adapter_client([(307, {"Location": "https://elsewhere.example/jsonrpc"}, b"")] * 3, monkeypatch)
+    client.uid = 2
+    with pytest.raises(RequestMayHaveRun, match="HTTP 307"):
+        client.search("res.partner", [])
+    assert len(adapter.sent) == 1
+
+
+def test_login_is_retried_after_a_truncated_answer_like_a_model_read(monkeypatch):
+    client, adapter = adapter_client([], monkeypatch)
+    answers = [requests.exceptions.ChunkedEncodingError("incomplete"), requests.exceptions.ChunkedEncodingError("incomplete"), None]
+    original = adapter.send
+
+    def send(request, **kwargs):
+        error = answers.pop(0)
+        if error is not None:
+            adapter.sent.append(request)
+            raise error
+        return original(request, **kwargs)
+
+    adapter.send = send
+    client.connect()
+    assert client.uid == 7
+    assert len(adapter.sent) == 3
+
+
+@pytest.mark.parametrize("status,body", [
+    (502, b'{"jsonrpc": "2.0", "id": 99, "result": 7}'),
+    (200, b'{"jsonrpc": "2.0", "id": 2, "result": 7}'),
+    (200, b'{"jsonrpc": "2.0", "id": true, "result": 7}'),
+    (200, b'{"id": 1, "result": 7}'),
+], ids=["502-wrong-id", "wrong-id", "true-is-not-1", "no-jsonrpc"])
+def test_a_login_answer_must_be_a_valid_json_rpc_answer(status, body, monkeypatch):
+    client, adapter = adapter_client([(status, {}, body)], monkeypatch)
+    with pytest.raises(RequestMayHaveRun, match="not a JSON-RPC answer"):
+        client.connect()
+    assert client.uid is None or client.uid is False or not client.uid
+    assert len(adapter.sent) == 1
+
+
+def test_an_id_of_true_is_not_the_request_id_1(monkeypatch):
+    client, adapter = adapter_client([(200, {}, b'{"jsonrpc": "2.0", "id": true, "result": 7}')], monkeypatch)
+    client.uid = 2
+    with pytest.raises(RequestMayHaveRun, match="not a JSON-RPC answer"):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+
+
+def test_an_unsupported_scheme_is_refused_before_sending(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, adapter = adapter_client([], monkeypatch)
+    client.uid = 2
+    client.url = "ftp://example.com"
+    with pytest.raises(client_module.RequestNotSent, match="not sent"):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'name': 'x'}])"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 1, result.output
+    assert "not sent" in json.loads(result.output)["data"]["error"]
+    assert adapter.sent == []

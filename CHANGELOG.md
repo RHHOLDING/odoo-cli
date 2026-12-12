@@ -25,6 +25,13 @@ connection error. Changes behaviour on purpose.
   undecodable body, an `http.client` error) means it may have run, also one a connect failure was chained from. A builtin
   socket error beneath a never-sent marker is the same refusal and is ignored; the chain is walked by path, so the same
   error reached beside a marker still counts. No flag turns this off.
+- **The request is serialized and prepared once, before the first attempt, and read or write is decided from that body.**
+  Every attempt sends exactly those bytes through the session's adapter (no second `Session.post` that prepares again), so
+  a payload changed after a failed attempt, or a value that compares as `search` but serializes as `write`, cannot turn a
+  read into repeated writes; an `args` mapping with the key `4` serializes as `{"4": ...}` and is a write. An unusable url
+  or a scheme without an adapter fails in that preparation: `RequestNotSent`, exit 1. A 3xx answer is never retried, for a
+  read or a write. Login goes through the same retry (including a truncated answer) and the same answer check: HTTP 200,
+  `jsonrpc` 2.0, the request's `id` (same type: `true` is not `1`), exactly one of `result` or an `error` object.
 - **A redirect is never followed, on any request.** JSON-RPC needs none, and following a 307/308 would send the body (a
   login's credentials, a write) again to another address. Login and every RPC are sent with `allow_redirects=False`; a 3xx
   on login fails naming the status and the `Location` (exit 1, `connection`); a 3xx on an RPC raises `RequestMayHaveRun`.
