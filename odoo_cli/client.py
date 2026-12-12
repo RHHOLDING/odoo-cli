@@ -302,8 +302,8 @@ def _valid_timeout(timeout: Any) -> bool:
                       and 0 < i <= threading.TIMEOUT_MAX) for i in items)
 
 
-def _not_built(error: BaseException) -> 'RequestNotSent':
-    return RequestNotSent(f"Request not sent: it could not be built ({type(error).__name__}: {error})")
+def _not_built(error: BaseException, redact=str) -> 'RequestNotSent':
+    return RequestNotSent(redact(f"Request not sent: it could not be built ({type(error).__name__}: {error})"))
 
 
 def _sent_request(body: Any) -> Any:
@@ -420,7 +420,7 @@ class OdooClient:
             self.session.get_adapter(prepared.url)
             return prepared
         except (ValueError, TypeError, UnicodeError, requests.exceptions.RequestException) as e:
-            raise RequestNotSent(self._redact(str(_not_built(e)))) from e
+            raise _not_built(e, self._redact) from e
 
     def _still_running(self, body: str) -> 'ServerStillRunningTimeout':
         request = _sent_request(body)
@@ -471,7 +471,7 @@ class OdooClient:
         # urllib3 1.26 does not enforce the declared Content-Length unless asked to: a body that ended early is
         # not an answer, even when what arrived parses as JSON.
         remaining = getattr(getattr(response, 'raw', None), 'length_remaining', None)
-        if isinstance(remaining, int) and not isinstance(remaining, bool) and remaining > 0:
+        if isinstance(remaining, int) and remaining > 0:
             raise RequestMayHaveRun(
                 f"The answer ended {remaining} bytes before the length it declared: it may have run on the server. It "
                 f"was sent once and not again. Check the result before you repeat it."
@@ -483,9 +483,11 @@ class OdooClient:
         status = getattr(response, 'status_code', None)
         if isinstance(status, int) and 300 <= status < 400:
             # JSON-RPC never needs a redirect, and following one would send the POST again to another address.
+            location = response.headers.get('Location')
+            location = self._redact(location) if location else location
             raise RequestMayHaveRun(
                 f"{self.hostname} answered HTTP {status} with Location "
-                f"{self._redact(str(response.headers.get('Location')))!r}. The redirect was not followed and the request was not "
+                f"{location!r}. The redirect was not followed and the request was not "
                 f"sent again after this answer; it may have run on the server. Check the result before you repeat it, and fix "
                 f"the url (https, no trailing path, no redirecting proxy)."
             )
