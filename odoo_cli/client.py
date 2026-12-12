@@ -37,6 +37,9 @@ class RequestMayHaveRun(requests.exceptions.ConnectionError):
     """The connection broke after the request may have been sent: it may have run on the server, and it was not sent again."""
 
 
+MAY_HAVE_RUN_ERRORS = (RequestMayHaveRun, ServerStillRunningTimeout)  # a failure after the send: exit 4, error_type may_have_run
+
+
 class HeavyQueryRefused(PermissionError):
     """A search known to scan a whole large table on production, refused before it is sent."""
 
@@ -240,22 +243,6 @@ def _is_read_timeout(exc: BaseException) -> bool:
     return any(isinstance(e, (ReadTimeoutError, requests.exceptions.ReadTimeout)) for e, _ in _explicit_chain(exc))
 
 
-def _carries_response(exc: BaseException) -> bool:
-    """Any exception reachable from this one by an explicit link (args, reason, `raise ... from`) that holds an HTTP response.
-    Never the implicit `__context__`: an earlier, unrelated answer says nothing about this call."""
-    seen, stack = set(), [exc]
-    while stack:
-        current = stack.pop()
-        if not isinstance(current, BaseException) or id(current) in seen:
-            continue
-        seen.add(id(current))
-        if getattr(current, 'response', None) is not None:
-            return True
-        stack.extend(current.args)
-        stack.extend(x for x in (getattr(current, 'reason', None), current.__cause__) if x is not None)
-    return False
-
-
 def _never_sent(exc: BaseException) -> bool:
     """
     True only when the connection to Odoo could not be opened (refused, name not resolved, connect timeout) and
@@ -273,8 +260,8 @@ def _never_sent(exc: BaseException) -> bool:
     unsent = (NewConnectionError, NameResolutionError, ConnectTimeoutError, requests.exceptions.ConnectTimeout)
     sent = (ProtocolError, ReadTimeoutError, ResponseError, http.client.HTTPException, EOFError,
             requests.exceptions.ReadTimeout, requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError)
-    if _carries_response(exc):  # an answer exists somewhere in the chain: the request reached the server
-        return False
+    if any(getattr(e, 'response', None) is not None for e, _ in _explicit_chain(exc)):
+        return False  # an answer exists somewhere in the explicit chain: the request reached the server
     found_unsent = found_sent = False
     for current, beneath in _explicit_chain(exc):
         if isinstance(current, unsent):
