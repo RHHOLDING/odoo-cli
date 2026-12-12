@@ -30,7 +30,7 @@ class FakeResponse:
     is_redirect = False
     headers: dict = {}
 
-    def json(self):
+    def json(self, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": [7]}
 
 
@@ -214,8 +214,8 @@ class ScriptedAdapter(requests.adapters.HTTPAdapter):
         return response
 
 
-def adapter_client(answers, monkeypatch):
-    client = OdooClient(url="https://example.com", db="demo", username="u", password="secret", timeout=5)
+def adapter_client(answers, monkeypatch, url="https://example.com"):
+    client = OdooClient(url=url, db="demo", username="u", password="secret", timeout=5)
     client.session.trust_env = False  # a local proxy or netrc setting must not touch the scripted transport
     adapter = ScriptedAdapter(answers)
     client.session.mount("https://", adapter)
@@ -338,11 +338,18 @@ def test_version_reads_no_config(tmp_path, monkeypatch):
     (502, b'{"jsonrpc": "2.0", "id": 1, "result": 7}'),
     (200, b'{"jsonrpc": "2.0", "id": 2, "result": 7}'),
     (200, b'{"jsonrpc": "2.0", "id": 1, "error": null}'),
-    (200, b'{"jsonrpc": "2.0", "id": 1, "result": 7, "error": {"message": "x"}}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "result": 7, "error": {"code": 200, "message": "x"}}'),
     (200, b'{"jsonrpc": "2.0", "id": 1, "result": 7, "error": null}'),
     (200, b'{"id": 1, "result": 7}'),
     (200, b'{"jsonrpc": "2.0", "id": 1, "error": "boom"}'),
-], ids=["502-with-result", "wrong-id", "error-null", "result-and-error", "result-and-null-error", "no-jsonrpc", "error-not-an-object"])
+    (200, b'{"jsonrpc": "2.0", "id": 1, "error": {}}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "error": {"message": "no code"}}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "error": {"code": "200", "message": "code is a string"}}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "error": {"code": 200, "message": 5}}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "result": NaN}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "result": [1, Infinity]}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "result": -Infinity}'),
+], ids=["502-with-result", "wrong-id", "error-null", "result-and-error", "result-and-null-error", "no-jsonrpc", "error-not-an-object", "error-empty-object", "error-without-code", "error-code-is-a-string", "error-message-not-a-string", "result-nan", "result-infinity-in-list", "result-minus-infinity"])
 def test_an_answer_that_is_not_valid_for_this_request_may_have_run(status, body, monkeypatch):
     client, adapter = adapter_client([(status, {}, body)], monkeypatch)
     client.uid = 2
@@ -352,7 +359,7 @@ def test_an_answer_that_is_not_valid_for_this_request_may_have_run(status, body,
 
 
 def test_an_odoo_error_answer_is_still_an_error_not_may_have_run(monkeypatch):
-    body = b'{"jsonrpc": "2.0", "id": 1, "error": {"message": "Odoo Server Error", "data": {"message": "no"}}}'
+    body = b'{"jsonrpc": "2.0", "id": 1, "error": {"code": 200, "message": "Odoo Server Error", "data": {"message": "no"}}}'
     client, adapter = adapter_client([(200, {}, body)], monkeypatch)
     client.uid = 2
     with pytest.raises(ValueError, match="Odoo error"):
@@ -685,7 +692,7 @@ def test_a_connect_timeout_wrapping_an_exception_with_a_response_is_may_have_run
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("timeout", [-1, 0, float("nan"), (3, -1), "5", (1, 2, 3), (5,), ()], ids=["negative", "zero", "nan", "pair-negative", "string", "triple", "one-element-tuple", "empty-tuple"])
+@pytest.mark.parametrize("timeout", [-1, 0, float("nan"), (3, -1), "5", (1, 2, 3), (5,), (), float("inf"), (3, float("inf")), (float("inf"), 3), 1e12, (3, 1e30)], ids=["negative", "zero", "nan", "pair-negative", "string", "triple", "one-element-tuple", "empty-tuple", "inf", "pair-read-inf", "pair-connect-inf", "too-large", "pair-too-large"])
 def test_an_invalid_timeout_is_refused_before_sending(timeout, monkeypatch):
     from click.testing import CliRunner
     from odoo_cli.commands.exec_code import exec_code
@@ -733,3 +740,124 @@ def test_an_earlier_unrelated_response_in_the_implicit_context_does_not_make_a_f
     assert result.exit_code == 1, result.output
     assert json.loads(result.output)["data"]["error_type"] == "execution"
     assert len(calls) == 1
+
+
+def test_the_socket_layer_takes_what_the_validator_takes_and_refuses_what_it_refuses():
+    import socket
+    import threading
+
+    assert client_module._valid_timeout(threading.TIMEOUT_MAX) is True
+    assert client_module._valid_timeout(1e12) is False
+    with socket.socket() as sock:
+        sock.settimeout(threading.TIMEOUT_MAX)
+        with pytest.raises((OverflowError, ValueError)):
+            sock.settimeout(1e30)
+
+
+def test_the_url_userinfo_never_appears_in_hostname_or_a_message(monkeypatch):
+    url = "https://api_user:s3cretpw@example.com"
+    client, adapter = adapter_client([(502, {}, b"<html>bad gateway</html>"),
+                                      (307, {"Location": "https://api_user:s3cretpw@elsewhere.example/x"}, b"")], monkeypatch, url=url)
+    client.uid = 2
+    assert client.hostname == "example.com"
+    with pytest.raises(RequestMayHaveRun) as raised:
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert "s3cretpw" not in str(raised.value) and "api_user" not in str(raised.value)
+    with pytest.raises(RequestMayHaveRun) as raised:
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert "s3cretpw" not in str(raised.value) and "api_user" not in str(raised.value)
+    client.url = "https://api_user:s3cretpw@example.com:badport"
+    with pytest.raises(client_module.RequestNotSent) as raised:
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert "s3cretpw" not in str(raised.value)
+    client2, _ = adapter_client([], monkeypatch, url=url)
+
+    def refuse(request, **kwargs):
+        raise requests.exceptions.ConnectionError(f"HTTPSConnectionPool(host='example.com'): {url}/jsonrpc")
+
+    client2.session.get_adapter = lambda u: SimpleNamespace(send=refuse)
+    client2.uid = 2
+    with pytest.raises(RequestMayHaveRun) as raised:
+        client2.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert "s3cretpw" not in str(raised.value) and "api_user" not in str(raised.value)
+
+
+def test_connect_keeps_request_not_sent_and_exec_json_shows_its_error_type_and_exit_1(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, calls = make_client([refused()], monkeypatch)
+    client.uid = None
+    with pytest.raises(client_module.RequestNotSent, match="not sent"):
+        client.connect()
+    assert len(calls) == 1
+    client, calls = make_client([refused()], monkeypatch)
+    client.uid = None
+
+    class Ctx:
+        json_mode = True
+
+        @property
+        def client(self):
+            client.connect()
+
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "print(1)"], obj=Ctx())
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "connection"
+    assert "not sent" in json.loads(result.output)["data"]["error"]
+
+
+def test_agent_info_lists_exit_code_4_and_the_partial_script_warning():
+    from click.testing import CliRunner
+    from odoo_cli.commands.agent_info import agent_info
+
+    result = CliRunner().invoke(agent_info, ["--json"], obj=SimpleNamespace(client=SimpleNamespace(uid=None), config={}, json_mode=True))
+    codes = json.loads(result.output)["error_handling"]["exit_codes"]
+    assert "may_have_run" in codes["4"] and "NOT sent again" in codes["4"]
+    assert "writes the script made before it stand" in codes["1"]
+
+
+def test_ctrl_c_while_a_request_is_in_flight_is_reported_as_may_have_run_exit_4(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, calls = make_client([KeyboardInterrupt()], monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert client.interrupted_in_flight is True
+    client, calls = make_client([KeyboardInterrupt()], monkeypatch)
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'name': 'x'}])"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 4, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "may_have_run"
+    assert len(calls) == 1
+
+
+def test_ctrl_c_with_no_request_in_flight_is_the_ordinary_interrupt(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, calls = make_client([], monkeypatch)
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "raise KeyboardInterrupt()"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code != 4
+    assert calls == []
+
+
+def test_a_body_that_ends_before_its_declared_length_is_not_an_answer(monkeypatch):
+    client, adapter = adapter_client([], monkeypatch)
+    client.uid = 2
+    send = adapter.send
+
+    class ShortRaw(io.BytesIO):
+        length_remaining = 40  # urllib3 1.26 leaves this above 0 when the connection closed early and nothing enforced it
+
+    def short(request, **kwargs):
+        response = send(request, **kwargs)
+        response.raw = ShortRaw(response._content)
+        return response
+
+    adapter.send = short
+    with pytest.raises(RequestMayHaveRun, match="ended 40 bytes before"):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert len(adapter.sent) == 1

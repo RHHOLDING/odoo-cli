@@ -25,7 +25,7 @@ class FakeResponse:
     status_code = 200
     content = b""
 
-    def json(self):
+    def json(self, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": []}
 
 

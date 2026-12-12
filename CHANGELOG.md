@@ -35,8 +35,18 @@ the result before repeating it. Read retry comes back in 2.4 with its own design
   `reason`, `__cause__`; never the implicit `__context__`, where an earlier unrelated answer may sit): one answer means the
   request reached the server, exit 4.
 - **Proxy and CA settings from the environment are ignored since 2.3.0** (`trust_env = False`): `HTTP_PROXY`, `HTTPS_PROXY`,
-  `ALL_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and `~/.netrc` are no longer read. Checked: none is set on
-  either host that runs odoo-cli, and there is no CI. odoo-cli 2.3.0 has no proxy and no CA-bundle setting; a host that needs either is not supported by 2.3.0 (`verify_ssl` only switches certificate checking on or off). There is no new option.
+  `ALL_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and `~/.netrc` are no longer read. odoo-cli 2.3.0 has no proxy and no CA-bundle setting; a host that needs either is not supported by 2.3.0 (`verify_ssl` only switches certificate checking on or off). There is no new option.
+- **More answers are refused as "may have run".** An `error` member counts as an answer only when it is an object with an integer
+  `code` and a string `message` (Odoo's error answers always carry both). A body that holds `NaN`, `Infinity` or `-Infinity` is
+  not JSON (RFC 8259) and not an answer: a read of a float field that Odoo encodes as NaN now fails with `RequestMayHaveRun`
+  instead of returning it. A body that ends before the `Content-Length` it declared is refused (urllib3 1.26 does not enforce
+  the length unless asked to; urllib3 2 does).
+- **A Ctrl-C while a request is on its way is reported as `may_have_run` (exit 4) by `exec`**, not as an ordinary interrupt:
+  the call may have run. An interrupt with no request in flight is unchanged. The client sets `interrupted_in_flight`.
+- **The url's userinfo (`user:password@`) never appears in a message or in `hostname`.** The timeout check also refuses
+  non-finite values and values above what a socket takes (`threading.TIMEOUT_MAX`), before sending (exit 1). `connect()` keeps
+  `RequestNotSent` and `RequestMayHaveRun` as raised (it no longer turns `RequestNotSent` into a plain `ConnectionError`),
+  so `exec --json` shows the right `error_type` and exit code for the login too. `agent-info` lists exit 4.
 - **A redirect is never followed, on any request, and is `RequestMayHaveRun`** (login included; exit 4): JSON-RPC needs none, and
   following a 307/308 would send the body (a login's credentials, a write) again to another address. A malformed `Location`
   is the same error.

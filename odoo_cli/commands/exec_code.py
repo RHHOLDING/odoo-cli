@@ -261,6 +261,26 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
                 # Pretty print result if nothing was printed
                 pprint(exec_result)
 
+    except KeyboardInterrupt:
+        # Ctrl-C while a request was on its way: it may have run, the same exit 4 as any request that was sent.
+        # Any other interrupt (no request in flight) is the ordinary one.
+        if not getattr(client, 'interrupted_in_flight', False):
+            raise
+        stderr_output = stderr_capture.getvalue()
+        message = ("Interrupted while a request was on its way to Odoo: it may have run on the server and was not sent "
+                   "again. Check the result before you repeat it.")
+        if json_mode:
+            output_json({
+                "success": False,
+                "error": message,
+                "error_type": "may_have_run",
+                "stderr": stderr_output if stderr_output else None,
+            })
+        else:
+            click.echo(f"Execution error: {message}", err=True)
+            if stderr_output:
+                click.echo(stderr_output, err=True)
+        sys.exit(EXIT_MAY_HAVE_RUN)
     except Exception as e:
         stderr_output = stderr_capture.getvalue()
         # A request that may have run is no ordinary script failure: its own type and exit code, so a caller
