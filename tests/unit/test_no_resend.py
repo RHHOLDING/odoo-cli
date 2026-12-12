@@ -612,7 +612,7 @@ def test_a_login_answer_must_be_a_valid_json_rpc_answer(status, body, monkeypatc
     client, adapter = adapter_client([(status, {}, body)], monkeypatch)
     with pytest.raises(RequestMayHaveRun, match="not a JSON-RPC answer"):
         client.connect()
-    assert client.uid is None or client.uid is False or not client.uid
+    assert not client.uid
     assert len(adapter.sent) == 1
 
 

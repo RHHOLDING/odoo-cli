@@ -330,14 +330,15 @@ def retry_on_network_error(max_retries: int = 3, delay: float = 2.0):
     def decorator(func):
         @wraps(func)
         def wrapper(self, prepared, *args, **kwargs):
-            attempts = max_retries if is_read_call(_sent_request(prepared)) else 1
+            read = is_read_call(_sent_request(prepared))
+            attempts = max_retries if read else 1
             for attempt in range(attempts):
                 try:
                     return func(self, prepared, *args, **kwargs)
                 except requests.exceptions.ConnectionError as e:
                     if _is_read_timeout(e):
                         raise
-                    if attempts == 1:  # a write: the chain labels the failure, it never decides another send
+                    if not read:  # a write: the chain labels the failure, it never decides another send
                         if isinstance(e, RequestMayHaveRun):
                             raise
                         if _never_sent(e):
