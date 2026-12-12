@@ -14,7 +14,6 @@ Features:
 """
 
 import json
-import math
 import threading
 import os
 import re
