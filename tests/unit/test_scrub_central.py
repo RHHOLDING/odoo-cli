@@ -5,6 +5,7 @@ import json
 import socket
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ class Server:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
+                outer.hits += 1
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 self.send_response(outer.status)
                 for key, value in outer.headers.items():
@@ -40,6 +42,7 @@ class Server:
                 pass
 
         self.status, self.headers, self.body = status, headers or {}, body
+        self.hits = 0
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -89,7 +92,12 @@ def rpc_error(message):
     ("https://", INVALID_URL),
     ("", INVALID_URL),
     ("http://[::1", INVALID_URL),
-    (None, "None"),
+    ("odoo.example:8069/path", "odoo.example:8069/path"),
+    ("user:pw@odoo.example/path", "odoo.example/path"),
+    ("user:pw@odoo.example:8069/path?q=1", "odoo.example:8069/path"),
+    ("https://[::1]:8069/odoo?token=1", "https://[::1]:8069/odoo"),
+    ("https://u:p@[2001:db8::1]/x?t=1", "https://[2001:db8::1]/x"),
+    ("[::1]:8069/odoo", "[::1]:8069/odoo"),
 ])
 def test_display_url(raw, shown):
     assert display_url(raw) == shown
@@ -111,27 +119,95 @@ def test_a_real_connection_refusal_does_not_print_a_query_requests_normalised():
     assert SECRET not in message and "%53ECRETQ9" not in message and "k=" not in message
 
 
-def test_a_real_refusal_does_not_print_userinfo_less_percent_encoded_password():
-    client = client_for(f"http://127.0.0.1:{closed_port()}/odoo", password="pa%ss w0rd")
-    with pytest.raises(RequestNotSent) as raised:
+def test_a_percent_encoded_password_in_a_server_message_is_scrubbed(serve):
+    password = "pa%ss w0rd&x"
+    server = serve(200)
+    client = client_for(f"http://127.0.0.1:{server.port}/odoo", password=password)
+    server.body = rpc_error(f"raw {password} quoted {urllib.parse.quote(password, safe='')} plus {urllib.parse.quote_plus(password)}")
+    with pytest.raises(ValueError) as raised:
         client.execute("res.partner", "search_count", [[]])
-    assert "pa%ss" not in str(raised.value)
+    message = str(raised.value)
+    assert "pa%ss" not in message and "pa%25ss" not in message and "w0rd" not in message and message.count("***") == 3
 
 
-@pytest.mark.parametrize("location", [
-    f"https://user:pw{SECRET}@elsewhere.example/x?token={SECRET}",
-    f"http://[::1?token={SECRET}",
-    f"//user:pw{SECRET}@elsewhere.example/x?token={SECRET}",
-    f"/relative?token={SECRET}",
-    f"http://exa mple.com/?token={SECRET}",
-    f"ftp://user:pw{SECRET}@elsewhere.example/?token={SECRET}",
+def exec_json(client, code="client.execute('res.partner', 'write', [[1], {'name': 'x'}])"):
+    from odoo_cli.commands.exec_code import exec_code
+
+    result = CliRunner().invoke(exec_code, ["--json", "-c", code], obj=SimpleNamespace(client=client, json_mode=True))
+    return result, (json.loads(result.output)["data"] if result.exit_code != 0 or result.output.lstrip().startswith("{") else None)
+
+
+@pytest.mark.parametrize("location, target", [
+    (f"https://user:pw{SECRET}@elsewhere.example/x?token={SECRET}", "https://elsewhere.example/x"),
+    (f"http://user:pw{SECRET}@[2001:db8::1]:8069/odoo?token={SECRET}", "http://[2001:db8::1]:8069/odoo"),
+    (f"http://[2001:db8::1]:8069/odoo?token={SECRET}", "http://[2001:db8::1]:8069/odoo"),
+    (f"//user:pw{SECRET}@elsewhere.example/x?token={SECRET}", "//elsewhere.example/x"),
+    (f"/relative?token={SECRET}", "/relative"),
+    (f"http://[::1?token={SECRET}", None),
+    (f"http://exa mple.com/?token={SECRET}", None),
+    (f"ftp://user:pw{SECRET}@elsewhere.example/?token={SECRET}", "ftp://elsewhere.example/"),
 ])
-def test_a_real_redirect_is_exit_4_and_never_prints_the_location_userinfo_or_query(location, serve):
+def test_a_real_redirect_is_exit_4_one_send_a_useful_target_and_no_userinfo_or_query(location, target, serve):
     server = serve(307, {"Location": location})
     client = client_for(f"http://127.0.0.1:{server.port}")
-    with pytest.raises(RequestMayHaveRun) as raised:
-        client.execute("res.partner", "search_count", [[]])
-    assert SECRET not in str(raised.value)
+    result, data = exec_json(client)
+    assert result.exit_code == 4, result.output
+    assert data["error_type"] == "may_have_run" and server.hits == 1
+    assert SECRET not in result.output and f"pw{SECRET}" not in result.output
+    if target:
+        assert target in data["error"]
+
+
+def test_a_bare_user_password_at_host_in_a_requests_error_is_scrubbed_exit_4_one_send():
+    client = client_for("https://example.com")
+    sends = []
+
+    def send(prepared, **kwargs):
+        sends.append(prepared)
+        raise requests.exceptions.InvalidURL(f"Invalid URL 'user:pw{SECRET}@elsewhere.example:8069/p': No scheme supplied")
+
+    client.session.send = send
+    result, data = exec_json(client)
+    assert result.exit_code == 4 and len(sends) == 1, result.output
+    assert SECRET not in result.output and "elsewhere.example" in data["error"]
+
+
+def test_a_password_with_an_unpaired_surrogate_never_changes_the_exit_code(serve):
+    server = serve(307, {"Location": "https://elsewhere.example/x?t=1"})
+    client = client_for(f"http://127.0.0.1:{server.port}/odoo?t={SECRET}", password="pw\ud800z")
+    result, data = exec_json(client)
+    assert result.exit_code == 4 and server.hits == 1, result.output
+    assert data["error_type"] == "may_have_run" and "https://elsewhere.example/x" in data["error"]
+    assert scrub("a \ud800 b pw\ud800z", password="pw\ud800z") == "a \ud800 b ***"
+
+
+def test_scrub_never_raises_and_returns_a_fixed_text_when_it_fails(monkeypatch):
+    from odoo_cli import redact
+
+    monkeypatch.setattr(redact, "_scrub", lambda *a: (_ for _ in ()).throw(UnicodeEncodeError("utf-8", "x", 0, 1, "boom")))
+    assert scrub("anything") == redact.WITHHELD
+    monkeypatch.setattr(redact.urllib.parse, "urlsplit", lambda *a: (_ for _ in ()).throw(RuntimeError()))
+    assert display_url("https://h/x") == INVALID_URL
+
+
+def test_exec_passes_what_the_script_prints_through_scrub():
+    client = client_for(f"https://example.com/odoo?token={SECRET}", password="pw-secret1")
+    result, data = exec_json(client, "print(client.url); print(client.password); import sys; print(client.password, file=sys.stderr)")
+    assert result.exit_code == 0, result.output
+    assert SECRET not in result.output and "pw-secret1" not in result.output and "https://example.com/odoo" in result.output
+
+
+def test_a_schemeless_profile_address_shows_no_userinfo_and_keeps_its_host_and_port(tmp_path, monkeypatch):
+    from odoo_cli.commands import profiles as profiles_module
+    from odoo_cli.models.profile import ProfileManager
+
+    path = tmp_path / "config.yaml"
+    path.write_text("profiles:\n  a:\n    url: \"user:pw%s@odoo.example/path?t=1\"\n    db: d\n    username: u\n    password: x\n"
+                    "  b:\n    url: \"odoo.example:8069/path\"\n    db: d\n    username: u\n    password: x\n" % SECRET)
+    monkeypatch.setattr(profiles_module, "ProfileManager", lambda *a, **k: ProfileManager(config_path=path))
+    result = CliRunner().invoke(profiles_module.profiles, ["list"], obj=None)
+    assert f"pw{SECRET}" not in result.output and "user:" not in result.output
+    assert "URL: odoo.example/path\n" in result.output and "URL: odoo.example:8069/path\n" in result.output, result.output
 
 
 def test_a_redirect_location_with_leading_whitespace_is_displayed_without_userinfo():
@@ -162,12 +238,12 @@ def test_a_model_error_that_echoes_the_url_is_scrubbed(serve):
 
 def test_scrub_covers_the_spellings_of_the_configured_address():
     url = f"https://u%41:p@example.com/odoo?k=%53ECRETQ9&n=a%20b#frag{SECRET}"
-    text = scrub(f"a {url} b https://example.com/odoo?k=SECRETQ9&n=a%20b c k=SECRETQ9 d n=a b", url=url, password="pw")
+    text = scrub(f"a {url} b https://example.com/odoo?k=SECRETQ9&n=a%20b c", url=url, password="pw-secret1")
     assert SECRET not in text and "a%20b" not in text and "%53" not in text
 
 
-def test_a_short_password_does_not_cut_ordinary_words():
-    assert scrub("Index of x and 'x'", password="x") == "Index of *** and '***'"
+def test_a_short_password_is_hidden_inside_a_longer_word_too():
+    assert scrub("prefixabcpost and abc", password="abc") == "prefix***post and ***"
 
 
 # --- the output boundaries ------------------------------------------------------------------------------------

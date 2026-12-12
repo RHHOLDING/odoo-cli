@@ -35,7 +35,7 @@ def test_a_bad_port_is_refused_without_printing_the_url(url, monkeypatch):
 
 
 def test_a_build_error_that_repeats_the_url_is_redacted(monkeypatch):
-    client = OdooClient(url=f"https://example.com/odoo?token={SECRET}", db="demo", username="u", password="x")
+    client = OdooClient(url=f"https://example.com/odoo?token={SECRET}", db="demo", username="u", password="pw-secret1")
     client.uid = 2
     full = f"{client.url}/jsonrpc"
     monkeypatch.setattr(client.session, "get_adapter", lambda url: (_ for _ in ()).throw(requests.exceptions.InvalidURL(f"Invalid URL {full!r}")))

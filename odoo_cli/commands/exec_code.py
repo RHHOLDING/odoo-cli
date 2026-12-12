@@ -210,8 +210,8 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
         with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
             exec(code_to_run, namespace)
 
-        stdout_output = stdout_capture.getvalue()
-        stderr_output = stderr_capture.getvalue()
+        stdout_output = scrub(stdout_capture.getvalue())
+        stderr_output = scrub(stderr_capture.getvalue())
 
         # Get result (either from 'result' variable or stdout)
         exec_result = namespace.get('result')

@@ -411,6 +411,9 @@ class OdooClient:
         self.session.trust_env = False
         self.session.auth = None
         self.session.hooks = {'response': []}
+        # A redirect is never followed, so requests must not parse its Location either: a malformed one would raise
+        # an error that repeats the address of the answer. _read_answer reports every 3xx.
+        self.session.resolve_redirects = lambda *args, **kwargs: iter(())
 
         # Configure connection pooling (single persistent connection)
         from requests.adapters import HTTPAdapter
