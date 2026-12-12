@@ -979,7 +979,7 @@ def test_ctrl_c_after_the_login_while_the_script_is_validated_is_may_have_run_ex
     from odoo_cli.commands import exec_code as exec_module
 
     client, calls = make_client([], monkeypatch)
-    client_module._request_handed_to_transport = True  # the login was sent
+    monkeypatch.setattr(client_module, "_request_handed_to_transport", True)  # the login was sent
 
     def interrupted(code):
         raise KeyboardInterrupt()
