@@ -26,6 +26,13 @@ the result before repeating it. Read retry comes back in 2.4 with its own design
 - **The request is serialized once** (`allow_nan=False`, so a NaN in the params is `RequestNotSent`, exit 1) and sent as one
   prepared request through the session, so cookies a gateway sets are kept for the next call. An unusable url or a scheme
   without an adapter fails before sending (`RequestNotSent`). A request that is not a JSON object is refused before sending.
+- **Once by construction: nothing in requests can send a request again.** The session does not read the environment
+  (`trust_env = False`: no `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`, `REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE`, `~/.netrc`), has no auth
+  handler (a Digest handler resends after a 401) and no response hook; every request is built with `auth=None` and
+  `hooks=None`. A session that was given an auth handler or a response hook is refused before sending (`RequestNotSent`,
+  exit 1). An invalid timeout (negative, zero, NaN, not a number or a pair of numbers) is refused before sending the same
+  way. `_never_sent` looks for an HTTP response anywhere in the exception chain (also `__cause__` and `__context__`):
+  one answer means the request reached the server, exit 4.
 - **A redirect is never followed, on any request, and is `RequestMayHaveRun`** (login included; exit 4): JSON-RPC needs none, and
   following a 307/308 would send the body (a login's credentials, a write) again to another address. A malformed `Location`
   is the same error.

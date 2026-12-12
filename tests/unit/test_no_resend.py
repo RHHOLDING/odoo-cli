@@ -638,3 +638,77 @@ def test_a_cookie_set_by_answer_1_is_sent_on_call_2(monkeypatch):
     assert client.search("res.partner", []) == 7
     assert "Cookie" not in adapter.sent[0].headers
     assert adapter.sent[1].headers.get("Cookie") == "gw=abc"
+
+
+def test_the_session_has_no_hook_no_auth_and_does_not_read_the_environment():
+    client = OdooClient(url="https://example.com", db="demo", username="u", password="x", timeout=5)
+    assert client.session.hooks["response"] == []
+    assert client.session.auth is None
+    assert client.session.trust_env is False
+
+
+@pytest.mark.parametrize("how", ["digest-auth", "response-hook"])
+def test_a_digest_style_resend_hook_in_the_session_is_refused_before_sending(how, monkeypatch):
+    from click.testing import CliRunner
+    from requests.auth import HTTPDigestAuth
+    from odoo_cli.commands.exec_code import exec_code
+
+    challenge = (401, {"WWW-Authenticate": 'Digest realm="odoo", nonce="n1", qop="auth"'}, b"")
+    client, adapter = adapter_client([challenge, challenge, (200, {}, b'{"jsonrpc": "2.0", "id": 1, "result": 7}')], monkeypatch)
+    client.uid = 2
+    if how == "digest-auth":
+        client.session.auth = HTTPDigestAuth("u", "p")
+    else:
+        client.session.hooks["response"].append(HTTPDigestAuth("u", "p").handle_401)
+    with pytest.raises(client_module.RequestNotSent, match="resend|again"):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert adapter.sent == []
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'name': 'x'}])"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 1, result.output
+    assert adapter.sent == []
+
+
+@pytest.mark.parametrize("nest", ["args", "cause", "context"])
+def test_a_connect_timeout_wrapping_an_exception_with_a_response_is_may_have_run(nest, monkeypatch):
+    answered = requests.exceptions.HTTPError("401", response=requests.Response())
+    marker = MaxRetryError(None, "/jsonrpc", ConnectTimeoutError(None, "connect timed out"))
+    if nest == "args":
+        error = requests.exceptions.ConnectTimeout(marker, answered)
+    elif nest == "cause":
+        error = requests.exceptions.ConnectTimeout(marker)
+        error.__cause__ = answered
+    else:
+        try:
+            try:
+                raise answered
+            except requests.exceptions.HTTPError:
+                raise requests.exceptions.ConnectTimeout(marker)
+        except requests.exceptions.ConnectTimeout as caught:
+            error = caught
+    assert client_module._never_sent(error) is False
+    client, calls = make_client([error], monkeypatch)
+    with pytest.raises(RequestMayHaveRun):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("timeout", [-1, 0, float("nan"), (3, -1), "5", (1, 2, 3)], ids=["negative", "zero", "nan", "pair-negative", "string", "triple"])
+def test_an_invalid_timeout_is_refused_before_sending(timeout, monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, adapter = adapter_client([], monkeypatch)
+    client.uid = 2
+    client.timeout = timeout
+    with pytest.raises(client_module.RequestNotSent, match="not sent.*timeout"):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'name': 'x'}])"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 1, result.output
+    assert adapter.sent == []
+
+
+@pytest.mark.parametrize("timeout", [5, 0.5, None, (3, 5), (3, None)])
+def test_a_valid_timeout_is_accepted(timeout):
+    assert client_module._valid_timeout(timeout) is True

@@ -240,6 +240,21 @@ def _is_read_timeout(exc: BaseException) -> bool:
     return any(isinstance(e, (ReadTimeoutError, requests.exceptions.ReadTimeout)) for e, _ in _explicit_chain(exc))
 
 
+def _carries_response(exc: BaseException) -> bool:
+    """Any exception reachable from this one (args, reason, __cause__ and __context__) that holds an HTTP response."""
+    seen, stack = set(), [exc]
+    while stack:
+        current = stack.pop()
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if getattr(current, 'response', None) is not None:
+            return True
+        stack.extend(current.args)
+        stack.extend(x for x in (getattr(current, 'reason', None), current.__cause__, current.__context__) if x is not None)
+    return False
+
+
 def _never_sent(exc: BaseException) -> bool:
     """
     True only when the connection to Odoo could not be opened (refused, name not resolved, connect timeout) and
@@ -257,7 +272,7 @@ def _never_sent(exc: BaseException) -> bool:
     unsent = (NewConnectionError, NameResolutionError, ConnectTimeoutError, requests.exceptions.ConnectTimeout)
     sent = (ProtocolError, ReadTimeoutError, ResponseError, http.client.HTTPException, EOFError,
             requests.exceptions.ReadTimeout, requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError)
-    if getattr(exc, 'response', None) is not None:  # an answer exists: the request reached the server
+    if _carries_response(exc):  # an answer exists somewhere in the chain: the request reached the server
         return False
     found_unsent = found_sent = False
     for current, beneath in _explicit_chain(exc):
@@ -279,6 +294,13 @@ def _is_answer(data: Any, request_id: Any) -> bool:
     if "error" in data:
         return isinstance(data["error"], dict) and "result" not in data
     return "result" in data
+
+
+def _valid_timeout(timeout: Any) -> bool:
+    """What requests accepts before it opens a socket: None, a number above 0, or a (connect, read) pair of those."""
+    items = timeout if isinstance(timeout, tuple) else (timeout,)
+    return len(items) in (1, 2) and all(
+        i is None or (isinstance(i, (int, float)) and not isinstance(i, bool) and i > 0) for i in items)
 
 
 def _not_built(error: BaseException) -> 'RequestNotSent':
@@ -345,6 +367,11 @@ class OdooClient:
 
         # Create persistent session with connection pooling
         self.session = requests.Session()
+        # Once by construction: nothing in requests may send a request again behind our back. No environment
+        # (proxies, CA bundles, ~/.netrc), no auth handler (Digest resends after a 401), no response hook.
+        self.session.trust_env = False
+        self.session.auth = None
+        self.session.hooks = {'response': []}
 
         # Configure connection pooling (single persistent connection)
         from requests.adapters import HTTPAdapter
@@ -364,10 +391,20 @@ class OdooClient:
             raise _not_built(e) from e
 
     def _build(self, body: str) -> 'requests.PreparedRequest':
-        """The prepared POST of the body. An unusable url or a scheme without an adapter fails here: RequestNotSent."""
+        """
+        The prepared POST of the body. An unusable url, a scheme without an adapter, an invalid timeout, or anything
+        that could make requests send it again (an auth handler, a response hook) fails here: RequestNotSent.
+        """
         try:
+            if self.session.auth is not None or self.session.hooks.get('response'):
+                raise ValueError("the session has an auth handler or a response hook, which can send the request again (a Digest 401 does)")
+            if not _valid_timeout(self.timeout):
+                raise ValueError(f"invalid timeout {self.timeout!r}")
             prepared = self.session.prepare_request(requests.Request(
-                'POST', f"{self.url}/jsonrpc", data=body, headers={'Content-Type': 'application/json'}))
+                'POST', f"{self.url}/jsonrpc", data=body, headers={'Content-Type': 'application/json'},
+                auth=None, hooks=None))
+            if prepared.hooks.get('response'):
+                raise ValueError("the request carries a response hook, which can send it again")
             self.session.get_adapter(prepared.url)
             return prepared
         except (ValueError, TypeError, UnicodeError, requests.exceptions.RequestException) as e:
