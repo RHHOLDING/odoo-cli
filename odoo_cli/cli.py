@@ -6,6 +6,7 @@ import click
 import sys
 import os
 from typing import Optional
+from odoo_cli import __version__
 from odoo_cli.models.context import CliContext
 from odoo_cli.config import PROFILE_SUGGESTION, ProfileNotFoundError, load_config, validate_config
 from odoo_cli.utils.output import output_error
@@ -18,6 +19,7 @@ OFFLINE_COMMANDS = frozenset({'config', 'profiles', 'context'})
 
 
 @click.group(invoke_without_command=True)
+@click.version_option(version=__version__, prog_name='odoo-cli', message='%(prog)s %(version)s')
 @click.option('--json', is_flag=True, help='Output pure JSON to stdout')
 @click.option('--llm-help', is_flag=True, help='Show LLM-optimized help (JSON format)')
 @click.option('--force', is_flag=True, help='Override readonly profile protection for write operations')

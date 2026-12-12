@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 A write whose connection broke after it was sent could run twice: the client sent it again on any
 connection error. Changes behaviour on purpose.
 
+### Added
+- `odoo-cli --version` prints `odoo-cli <version>` (the version of the package the running process imported) and exits 0. It is eager: no profile, config file or network is read.
+
 ### Changed
 - **A request is sent again only when the connection to Odoo could not be opened. Once a request may have reached Odoo, every failure that is not a valid JSON-RPC answer ends with exit 4 (error_type may_have_run) and the request is not sent again.** Retried (as before, max 3 attempts, 2 s apart): urllib3 `NewConnectionError`
   (refused), `NameResolutionError`, `ConnectTimeoutError`, `requests.ConnectTimeout`. Every other

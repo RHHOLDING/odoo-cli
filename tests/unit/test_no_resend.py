@@ -298,3 +298,30 @@ def test_a_read_timeout_in_exec_json_exits_4_like_a_request_that_may_have_run():
                                 obj=SimpleNamespace(client=object(), json_mode=True))
     assert result.exit_code == 4, result.output
     assert json.loads(result.output)["data"]["error_type"] == "may_have_run"
+
+
+def test_version_prints_the_running_package_version_without_a_profile(tmp_path, monkeypatch):
+    """odoo-cli --version prints the running package version without a profile"""
+    import odoo_cli
+    from click.testing import CliRunner
+    from odoo_cli.cli import cli
+    monkeypatch.setenv('HOME', str(tmp_path))
+    result = CliRunner().invoke(cli, ['--version'])
+    assert result.exit_code == 0
+    assert result.output == f'odoo-cli {odoo_cli.__version__}\n'
+
+
+def test_version_reads_no_config(tmp_path, monkeypatch):
+    """odoo-cli --version reads no config"""
+    from click.testing import CliRunner
+    import odoo_cli.cli as cli_mod
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    def boom(*a, **k):
+        raise AssertionError('config read')
+    monkeypatch.setattr(cli_mod, 'load_config', boom)
+    result = CliRunner().invoke(cli_mod.cli, ['--version'])
+    assert result.exit_code == 0
+    assert result.output.startswith('odoo-cli ')
+    assert list(tmp_path.iterdir()) == []

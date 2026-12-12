@@ -197,6 +197,7 @@ agent-info      Complete API reference for LLM agents
 --force         Override readonly profile protection
 --profile NAME  Use specific profile
 --json          Output JSON format
+--version       Print `odoo-cli <version>` and exit (reads no profile, config or network)
 ```
 
 ## JSON Output
