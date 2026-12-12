@@ -669,23 +669,15 @@ def test_a_digest_style_resend_hook_in_the_session_is_refused_before_sending(how
     assert adapter.sent == []
 
 
-@pytest.mark.parametrize("nest", ["args", "cause", "context"])
+@pytest.mark.parametrize("nest", ["args", "cause"])
 def test_a_connect_timeout_wrapping_an_exception_with_a_response_is_may_have_run(nest, monkeypatch):
     answered = requests.exceptions.HTTPError("401", response=requests.Response())
     marker = MaxRetryError(None, "/jsonrpc", ConnectTimeoutError(None, "connect timed out"))
     if nest == "args":
         error = requests.exceptions.ConnectTimeout(marker, answered)
-    elif nest == "cause":
+    else:
         error = requests.exceptions.ConnectTimeout(marker)
         error.__cause__ = answered
-    else:
-        try:
-            try:
-                raise answered
-            except requests.exceptions.HTTPError:
-                raise requests.exceptions.ConnectTimeout(marker)
-        except requests.exceptions.ConnectTimeout as caught:
-            error = caught
     assert client_module._never_sent(error) is False
     client, calls = make_client([error], monkeypatch)
     with pytest.raises(RequestMayHaveRun):
@@ -693,7 +685,7 @@ def test_a_connect_timeout_wrapping_an_exception_with_a_response_is_may_have_run
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("timeout", [-1, 0, float("nan"), (3, -1), "5", (1, 2, 3)], ids=["negative", "zero", "nan", "pair-negative", "string", "triple"])
+@pytest.mark.parametrize("timeout", [-1, 0, float("nan"), (3, -1), "5", (1, 2, 3), (5,), ()], ids=["negative", "zero", "nan", "pair-negative", "string", "triple", "one-element-tuple", "empty-tuple"])
 def test_an_invalid_timeout_is_refused_before_sending(timeout, monkeypatch):
     from click.testing import CliRunner
     from odoo_cli.commands.exec_code import exec_code
@@ -712,3 +704,32 @@ def test_an_invalid_timeout_is_refused_before_sending(timeout, monkeypatch):
 @pytest.mark.parametrize("timeout", [5, 0.5, None, (3, 5), (3, None)])
 def test_a_valid_timeout_is_accepted(timeout):
     assert client_module._valid_timeout(timeout) is True
+
+
+def test_an_earlier_unrelated_response_in_the_implicit_context_does_not_make_a_fresh_refusal_may_have_run(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    def refusal_while_handling_an_earlier_answer():
+        try:
+            raise requests.exceptions.HTTPError("401", response=requests.Response())
+        except requests.exceptions.HTTPError:
+            return urllib3_refused()  # raised later, in the handler: __context__ is the earlier answer
+
+    error = refusal_while_handling_an_earlier_answer()
+    try:
+        try:
+            raise requests.exceptions.HTTPError("401", response=requests.Response())
+        except requests.exceptions.HTTPError:
+            raise error
+    except requests.exceptions.ConnectionError as caught:
+        error = caught
+    assert isinstance(error.__context__, requests.exceptions.HTTPError)
+    assert error.__context__.response is not None
+    assert client_module._never_sent(error) is True
+    client, calls = make_client([error], monkeypatch)
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'name': 'x'}])"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "execution"
+    assert len(calls) == 1

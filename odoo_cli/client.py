@@ -241,7 +241,8 @@ def _is_read_timeout(exc: BaseException) -> bool:
 
 
 def _carries_response(exc: BaseException) -> bool:
-    """Any exception reachable from this one (args, reason, __cause__ and __context__) that holds an HTTP response."""
+    """Any exception reachable from this one by an explicit link (args, reason, `raise ... from`) that holds an HTTP response.
+    Never the implicit `__context__`: an earlier, unrelated answer says nothing about this call."""
     seen, stack = set(), [exc]
     while stack:
         current = stack.pop()
@@ -251,7 +252,7 @@ def _carries_response(exc: BaseException) -> bool:
         if getattr(current, 'response', None) is not None:
             return True
         stack.extend(current.args)
-        stack.extend(x for x in (getattr(current, 'reason', None), current.__cause__, current.__context__) if x is not None)
+        stack.extend(x for x in (getattr(current, 'reason', None), current.__cause__) if x is not None)
     return False
 
 
@@ -297,9 +298,9 @@ def _is_answer(data: Any, request_id: Any) -> bool:
 
 
 def _valid_timeout(timeout: Any) -> bool:
-    """What requests accepts before it opens a socket: None, a number above 0, or a (connect, read) pair of those."""
+    """What requests accepts before it opens a socket: None, a number above 0, or exactly a (connect, read) pair of those."""
     items = timeout if isinstance(timeout, tuple) else (timeout,)
-    return len(items) in (1, 2) and all(
+    return (len(items) == 2 or not isinstance(timeout, tuple)) and all(
         i is None or (isinstance(i, (int, float)) and not isinstance(i, bool) and i > 0) for i in items)
 
 

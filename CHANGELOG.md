@@ -26,13 +26,18 @@ the result before repeating it. Read retry comes back in 2.4 with its own design
 - **The request is serialized once** (`allow_nan=False`, so a NaN in the params is `RequestNotSent`, exit 1) and sent as one
   prepared request through the session, so cookies a gateway sets are kept for the next call. An unusable url or a scheme
   without an adapter fails before sending (`RequestNotSent`). A request that is not a JSON object is refused before sending.
-- **Once by construction: nothing in requests can send a request again.** The session does not read the environment
-  (`trust_env = False`: no `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`, `REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE`, `~/.netrc`), has no auth
-  handler (a Digest handler resends after a 401) and no response hook; every request is built with `auth=None` and
-  `hooks=None`. A session that was given an auth handler or a response hook is refused before sending (`RequestNotSent`,
-  exit 1). An invalid timeout (negative, zero, NaN, not a number or a pair of numbers) is refused before sending the same
-  way. `_never_sent` looks for an HTTP response anywhere in the exception chain (also `__cause__` and `__context__`):
-  one answer means the request reached the server, exit 4.
+- **Once by construction: nothing in requests can send a request again, with the stock adapter odoo-cli mounts itself.**
+  The session has no auth handler (a Digest handler resends after a 401) and no response hook; every request is built with
+  `auth=None` and `hooks=None`. A session that was given an auth handler or a response hook is refused before sending
+  (`RequestNotSent`, exit 1); the guard does not cover a caller who mounts an adapter configured to retry POSTs. An invalid
+  timeout (negative, zero, NaN, not a number, or anything but a single number or exactly a `(connect, read)` pair) is refused
+  before sending the same way. `_never_sent` looks for an HTTP response anywhere in the explicit exception chain (`args`,
+  `reason`, `__cause__`; never the implicit `__context__`, where an earlier unrelated answer may sit): one answer means the
+  request reached the server, exit 4.
+- **Proxy and CA settings from the environment are ignored since 2.3.0** (`trust_env = False`): `HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and `~/.netrc` are no longer read. Checked: none is set on
+  either host that runs odoo-cli, and there is no CI. A host that needs a proxy or a private CA bundle must say so in the
+  profile (`verify_ssl`) or be reached directly; there is no new option.
 - **A redirect is never followed, on any request, and is `RequestMayHaveRun`** (login included; exit 4): JSON-RPC needs none, and
   following a 307/308 would send the body (a login's credentials, a write) again to another address. A malformed `Location`
   is the same error.
