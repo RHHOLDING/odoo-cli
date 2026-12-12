@@ -158,15 +158,17 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
     try:
         client = ctx.client
     except Exception as e:
+        # A login whose answer never came was sent and may have been processed: the same exit 4 as any request.
+        may_have_run = isinstance(e, (RequestMayHaveRun, ServerStillRunningTimeout))
         if json_mode:
             output_json({
                 "success": False,
                 "error": str(e),
-                "error_type": "connection",
+                "error_type": "may_have_run" if may_have_run else "connection",
             })
         else:
             click.echo(f"Connection error: {e}")
-        sys.exit(1)
+        sys.exit(EXIT_MAY_HAVE_RUN if may_have_run else 1)
 
     # Check for common Odoo server-side patterns that won't work via JSON-RPC
     has_env_usage, env_patterns = _detect_env_usage(code_to_run)

@@ -32,6 +32,10 @@ class ServerStillRunningTimeout(TimeoutError):
     """No answer within the client timeout. The server is still running the call."""
 
 
+class RequestNotSent(ValueError):
+    """The request could not be built (a value JSON cannot carry, an unusable url): nothing was sent."""
+
+
 class RequestMayHaveRun(requests.exceptions.ConnectionError):
     """The connection broke after the request may have been sent: it may have run on the server, and it was not sent again."""
 
@@ -264,6 +268,16 @@ def _never_sent(exc: BaseException) -> bool:
     return found_unsent and not found_sent
 
 
+def _is_answer(data: Any, request_id: Any) -> bool:
+    """A JSON-RPC 2.0 answer to this request: jsonrpc "2.0", the same id, and exactly one of `result` (any value, null
+    included) or `error` as an object."""
+    if not isinstance(data, dict) or data.get("jsonrpc") != "2.0" or data.get("id") != request_id:
+        return False
+    if "error" in data:
+        return isinstance(data["error"], dict) and "result" not in data
+    return "result" in data
+
+
 def retry_on_network_error(max_retries: int = 3, delay: float = 2.0):
     """
     Decorator to retry a function when its request never reached the server.
@@ -373,15 +387,28 @@ class OdooClient:
         parsed_url = urllib.parse.urlparse(self.url)
         self.hostname = parsed_url.netloc
 
-    def _post(self, payload: Dict[str, Any]) -> 'requests.Response':
-        """POST one JSON-RPC request. A redirect is never followed: JSON-RPC needs none, and following one would send the body (a login's credentials, a write) again, to another address."""
+    def _prepare(self, payload: Dict[str, Any]) -> 'requests.PreparedRequest':
+        """Build the POST without sending it: a failure here means nothing left the machine (RequestNotSent)."""
+        try:
+            body = json.dumps(payload, allow_nan=False)
+            return self.session.prepare_request(requests.Request(
+                'POST', f"{self.url}/jsonrpc", data=body, headers={'Content-Type': 'application/json'}))
+        except (ValueError, TypeError, UnicodeError, RecursionError, requests.exceptions.RequestException) as e:
+            raise RequestNotSent(f"Request not sent: it could not be built ({type(e).__name__}: {e})") from e
+
+    def _send(self, prepared: 'requests.PreparedRequest') -> 'requests.Response':
+        """POST a prepared request. A redirect is never followed: JSON-RPC needs none, and following one would send the body (a login's credentials, a write) again, to another address."""
         return self.session.post(
-            f"{self.url}/jsonrpc",
-            json=payload,
+            prepared.url,
+            data=prepared.body,
+            headers={'Content-Type': 'application/json'},
             timeout=self.timeout,
             verify=self.verify_ssl,
             allow_redirects=False,
         )
+
+    def _post(self, payload: Dict[str, Any]) -> 'requests.Response':
+        return self._send(self._prepare(payload))
 
     def connect(self) -> None:
         """
@@ -432,8 +459,20 @@ class OdooClient:
 
             logger.info(f"Successfully authenticated with {self.hostname} (uid: {self.uid})")
 
+        except requests.exceptions.ReadTimeout as e:
+            raise self._login_timeout() from e
+        except requests.exceptions.ConnectionError as e:
+            if _is_read_timeout(e):
+                raise self._login_timeout() from e
+            raise ConnectionError(f"Failed to connect to Odoo server: {str(e)}")
         except requests.exceptions.RequestException as e:
             raise ConnectionError(f"Failed to connect to Odoo server: {str(e)}")
+
+    def _login_timeout(self) -> 'ServerStillRunningTimeout':
+        return ServerStillRunningTimeout(
+            f"No answer from {self.hostname} to the login within {self.timeout}s. The login was sent and may have "
+            f"been processed; it was not sent again. Check the server before you retry."
+        )
 
     def _ensure_connected(self) -> None:
         """Ensure client is connected before operations."""
@@ -512,8 +551,9 @@ class OdooClient:
         """
         self._check_readonly(payload)
         self._check_heavy_query(payload)
+        prepared = self._prepare(payload)
         try:
-            response = self._post(payload)
+            response = self._send(prepared)
         except (requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError) as e:
             raise RequestMayHaveRun(
                 f"The answer broke after the request was sent: it may have run on the server, and it was "
@@ -552,12 +592,13 @@ class OdooClient:
             )
         try:
             data = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested deeper than the decoder reads
             data = None
-        if not isinstance(data, dict) or ("error" not in data and "result" not in data):
-            # An HTML gateway page, a short body, JSON without `result` or `error`: not an answer of Odoo's JSON-RPC.
+        if status != 200 or not _is_answer(data, payload.get("id")):
+            # An HTML gateway page, a short body, a non-200 status, JSON that is not an answer to this request.
             raise RequestMayHaveRun(
-                f"HTTP {status}: not a JSON-RPC answer from {self.hostname} (no `result` and no `error`). The request "
+                f"HTTP {status}: not a JSON-RPC answer from {self.hostname} (a valid answer is HTTP 200 with "
+                f"jsonrpc 2.0, this request's id, and exactly one of `result` or an `error` object). The request "
                 f"was sent and may have run on the server; it was not sent again. Check the result before you repeat it."
             )
 

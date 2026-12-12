@@ -29,8 +29,15 @@ connection error. Changes behaviour on purpose.
   on login fails naming the status and the `Location` (exit 1, `connection`); a 3xx on an RPC raises `RequestMayHaveRun`.
 - **Whatever cannot be read after the send may have run.** `ChunkedEncodingError`, `ContentDecodingError`, an error while
   the response is built (a malformed `Location` that requests parses even with redirects off), a body that is not JSON
-  (HTML gateway page, short body), a JSON body that is no object or holds neither `result` nor `error`: all raise
-  `RequestMayHaveRun`. A JSON-RPC answer with `result: null` is an answer.
+  (HTML gateway page, short body), nested deeper than the decoder reads (`RecursionError`), or not a valid answer to
+  this request: all raise `RequestMayHaveRun`. A valid answer is HTTP 200 with a JSON object holding `"jsonrpc": "2.0"`,
+  the request's `id`, and exactly one of `result` (any value, `null` included) or `error` as an object. A body that
+  looks like an answer on another status (a 502 with `result`), the wrong id, `"error": null` and `result` together
+  with `error` are not answers.
+- **A request that cannot be built is never "may have run".** The body is encoded with `allow_nan=False` and the request
+  prepared before anything is sent; a NaN in the params or an unusable url raises `RequestNotSent` (`exec`: `error_type
+  "execution"`, exit 1, "request not sent").
+- **A login whose answer times out is `may_have_run` too** (exit 4, `ServerStillRunningTimeout`), like any request that was sent.
 - **`odoo-cli exec --json` reports `RequestMayHaveRun` and `ServerStillRunningTimeout` as `error_type: "may_have_run"`
   with exit code 4** (until now `execution`, exit 1, like any script failure), so a caller that uses exit 4 as "do not
   repeat" also stops on a read timeout whose write may still be running. The answer is wrapped as before:

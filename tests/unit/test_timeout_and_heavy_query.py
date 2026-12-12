@@ -18,9 +18,17 @@ from odoo_cli.client import (ALLOW_HEAVY_ENV, HeavyQueryRefused, OdooClient, Ser
 RECENT = (datetime.date.today() - datetime.timedelta(days=3)).isoformat()
 
 
+def _decode(data, json=None):
+    """The request body the client posts, as the dict it was built from."""
+    import json as _json
+    return _json.loads(data) if data is not None else json
+
+
 class FakeResponse:
+    status_code = 200
+
     def json(self):
-        return {"result": []}
+        return {"jsonrpc": "2.0", "id": 1, "result": []}
 
 
 def make_client(db="demo", readonly=False, raises=None, monkeypatch=None):
@@ -31,7 +39,8 @@ def make_client(db="demo", readonly=False, raises=None, monkeypatch=None):
     calls = []
     errors = list(raises or [])
 
-    def post(url, json=None, **kwargs):
+    def post(url, data=None, json=None, **kwargs):
+        json = _decode(data, json)
         calls.append(json["params"]["args"][3:5] if json["params"].get("service") == "object" else None)
         if errors:
             raise errors.pop(0)

@@ -18,13 +18,19 @@ import odoo_cli.client as client_module
 from odoo_cli.client import OdooClient, RequestMayHaveRun
 
 
+def _decode(data, json=None):
+    """The request body the client posts, as the dict it was built from."""
+    import json as _json
+    return _json.loads(data) if data is not None else json
+
+
 class FakeResponse:
     status_code = 200
     is_redirect = False
     headers: dict = {}
 
     def json(self):
-        return {"result": [7]}
+        return {"jsonrpc": "2.0", "id": 1, "result": [7]}
 
 
 class Redirect(FakeResponse):
@@ -43,7 +49,8 @@ def make_client(raises, monkeypatch):
     errors = list(raises)
     client.posted = posted
 
-    def post(url, json=None, **kwargs):
+    def post(url, data=None, json=None, **kwargs):
+        json = _decode(data, json)
         calls.append(json)
         posted.append(kwargs)
         if errors:
@@ -210,6 +217,7 @@ class ScriptedAdapter(requests.adapters.HTTPAdapter):
 
 def adapter_client(answers, monkeypatch):
     client = OdooClient(url="https://example.com", db="demo", username="u", password="secret", timeout=5)
+    client.session.trust_env = False  # a local proxy or netrc setting must not touch the scripted transport
     adapter = ScriptedAdapter(answers)
     client.session.mount("https://", adapter)
     client.session.mount("http://", adapter)
@@ -325,3 +333,86 @@ def test_version_reads_no_config(tmp_path, monkeypatch):
     assert result.exit_code == 0
     assert result.output.startswith('odoo-cli ')
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("status,body", [
+    (502, b'{"jsonrpc": "2.0", "id": 1, "result": 7}'),
+    (200, b'{"jsonrpc": "2.0", "id": 2, "result": 7}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "error": null}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "result": 7, "error": {"message": "x"}}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "result": 7, "error": null}'),
+    (200, b'{"id": 1, "result": 7}'),
+    (200, b'{"jsonrpc": "2.0", "id": 1, "error": "boom"}'),
+], ids=["502-with-result", "wrong-id", "error-null", "result-and-error", "result-and-null-error", "no-jsonrpc", "error-not-an-object"])
+def test_an_answer_that_is_not_valid_for_this_request_may_have_run(status, body, monkeypatch):
+    client, adapter = adapter_client([(status, {}, body)], monkeypatch)
+    client.uid = 2
+    with pytest.raises(RequestMayHaveRun, match="not a JSON-RPC answer"):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert len(adapter.sent) == 1
+
+
+def test_an_odoo_error_answer_is_still_an_error_not_may_have_run(monkeypatch):
+    body = b'{"jsonrpc": "2.0", "id": 1, "error": {"message": "Odoo Server Error", "data": {"message": "no"}}}'
+    client, adapter = adapter_client([(200, {}, body)], monkeypatch)
+    client.uid = 2
+    with pytest.raises(ValueError, match="Odoo error"):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+
+
+def test_a_deeply_nested_answer_may_have_run(monkeypatch):
+    body = b"[" * 100000 + b"]" * 100000
+    client, adapter = adapter_client([(200, {}, body)], monkeypatch)
+    client.uid = 2
+    with pytest.raises(RequestMayHaveRun):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert len(adapter.sent) == 1
+
+
+def test_a_login_read_timeout_exits_4(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, _ = adapter_client([], monkeypatch)
+    def timeout(*a, **k):
+        raise requests.exceptions.ReadTimeout("read timed out")
+    client.session.post = timeout
+    with pytest.raises(client_module.ServerStillRunningTimeout):
+        client.connect()
+
+    class Ctx:
+        json_mode = True
+
+        @property
+        def client(self):
+            client.connect()
+
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "print(1)"], obj=Ctx())
+    assert result.exit_code == 4, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "may_have_run"
+
+
+def test_a_nan_in_the_params_is_refused_before_sending(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, adapter = adapter_client([], monkeypatch)
+    client.uid = 2
+    with pytest.raises(client_module.RequestNotSent, match="not sent"):
+        client.execute("res.partner", "write", [[1], {"x": float("nan")}])
+    assert adapter.sent == []
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.execute('res.partner', 'write', [[1], {'x': float('nan')}])"],
+                                obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 1, result.output
+    data = json.loads(result.output)["data"]
+    assert data["error_type"] == "execution" and "not sent" in data["error"]
+    assert adapter.sent == []
+
+
+def test_a_request_that_cannot_be_prepared_is_not_may_have_run(monkeypatch):
+    client, adapter = adapter_client([], monkeypatch)
+    client.uid = 2
+    client.url = "not-a-url"
+    with pytest.raises(client_module.RequestNotSent):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert adapter.sent == []
