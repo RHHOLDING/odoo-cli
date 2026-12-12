@@ -1,5 +1,5 @@
 """
-A read timeout is not retried (the server keeps running the call), a connection error is; known
+A read timeout is not retried (the server keeps running the call), a refused connection is; known
 whole-table scans are refused on production unless allowed.
 """
 
@@ -59,8 +59,10 @@ class TestTimeoutIsNotRetried:
             client.search_read("res.partner", [])
         assert len(calls) == 1
 
-    def test_a_connection_error_is_still_retried(self, monkeypatch):
-        client, calls = make_client(raises=[requests.exceptions.ConnectionError("reset")], monkeypatch=monkeypatch)
+    def test_a_refused_connection_is_still_retried(self, monkeypatch):
+        from urllib3.exceptions import MaxRetryError, NewConnectionError
+        refused = requests.exceptions.ConnectionError(MaxRetryError(None, "/jsonrpc", NewConnectionError(None, "refused")))
+        client, calls = make_client(raises=[refused], monkeypatch=monkeypatch)
         assert client.search_read("res.partner", [], ["name"]) == []
         assert len(calls) == 2
 

@@ -6,8 +6,9 @@ offering 75% higher throughput and 43% faster response times compared to XML-RPC
 
 Features:
 - Persistent HTTP session with connection pooling
-- Retry on connection errors only (2s delay, max 3 attempts); a timeout is not retried, the
-  server keeps running the call
+- Retry only a request that never reached the server (the connection could not be opened; 2s
+  delay, max 3 attempts); a timeout or a broken connection is not retried, the server may be running
+  the call
 - Refuses known heavy scans on production unless overridden
 - Response caching for frequently accessed data
 - Configurable timeout and SSL verification
@@ -29,6 +30,10 @@ logger = logging.getLogger(__name__)
 
 class ServerStillRunningTimeout(TimeoutError):
     """No answer within the client timeout. The server is still running the call."""
+
+
+class RequestMayHaveRun(requests.exceptions.ConnectionError):
+    """The connection broke after the request may have been sent: it may have run on the server, and it was not sent again."""
 
 
 class HeavyQueryRefused(PermissionError):
@@ -217,16 +222,43 @@ def _is_read_timeout(exc: BaseException) -> bool:
     return False
 
 
+def _never_sent(exc: BaseException) -> bool:
+    """
+    True only when the request provably never reached the server: the connection could not be opened
+    (refused, name not resolved, connect timeout) and nothing in the error chain says it was on the wire.
+    An aborted, reset or closed connection, a protocol error, or an error without a known reason may have
+    run on the server.
+    """
+    import http.client
+    from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ProtocolError, ReadTimeoutError, ResponseError
+    try:
+        from urllib3.exceptions import NameResolutionError
+    except ImportError:  # urllib3 1.x
+        NameResolutionError = NewConnectionError
+    unsent = (NewConnectionError, NameResolutionError, ConnectTimeoutError, requests.exceptions.ConnectTimeout)
+    sent = (ProtocolError, ReadTimeoutError, ResponseError, http.client.HTTPException, ConnectionError, EOFError)
+    chain, stack = [], [exc]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, BaseException) and not any(current is c for c in chain):
+            chain.append(current)
+            stack.extend(current.args)
+            stack.extend(x for x in (getattr(current, 'reason', None), current.__cause__, current.__context__) if x is not None)
+    return any(isinstance(c, unsent) for c in chain) and not any(isinstance(c, sent) for c in chain)
+
+
 def retry_on_network_error(max_retries: int = 3, delay: float = 2.0):
     """
-    Decorator to retry a function on connection errors.
+    Decorator to retry a function when its request never reached the server.
 
-    Only a connection that could not be made or broke is retried. A read timeout is not: the
-    request reached the server, which keeps running it (and holds a worker) until it finishes, so a
-    retry would run the same work again next to it.
+    Only a connection that could not be made is retried (refused, name not resolved, connect timeout).
+    A read timeout is not: the request reached the server, which keeps running it (and holds a worker)
+    until it finishes. A connection that broke after the request was sent is not either (aborted, reset,
+    remote disconnected): the server may have run it, and a retry would run a write twice. Both fail at
+    once.
 
     Args:
-        max_retries: Maximum number of retry attempts
+        max_retries: Maximum number of attempts
         delay: Delay in seconds between retries
     """
     def decorator(func):
@@ -237,7 +269,14 @@ def retry_on_network_error(max_retries: int = 3, delay: float = 2.0):
             for attempt in range(max_retries):
                 try:
                     return func(*args, **kwargs)
+                except RequestMayHaveRun:
+                    raise
                 except requests.exceptions.ConnectionError as e:
+                    if not _never_sent(e):
+                        raise RequestMayHaveRun(
+                            f"The connection broke after the request may have been sent: it may have run on "
+                            f"the server, and it was not sent again. Check the result before you repeat it. ({e})"
+                        ) from e
                     last_exception = e
                     if attempt < max_retries - 1:
                         logger.warning(

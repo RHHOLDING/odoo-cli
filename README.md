@@ -142,7 +142,7 @@ odoo-cli --force --profile production exec -c "result = client.create('res.partn
 whole-table scans before sending them: `queue.job` by `func_string` like/ilike without a
 `date_created` window and a `model_name`/`method_name` filter, and `mail.message` by `body`
 like/ilike without `res_id`. `--allow-heavy-query` (or `ODOO_CLI_ALLOW_HEAVY_QUERY=1`) runs one on
-purpose, outside 05-10 UTC. A read timeout is not retried: the server keeps running the call.
+purpose, outside 05-10 UTC. A read timeout is not retried: the server keeps running the call. Neither is a connection that broke after the request was sent (`RequestMayHaveRun`): it may have run; only a connection that could not be opened is retried.
 
 **Readonly means read-only.** On a `readonly: true` profile every model method outside a read
 allowlist is refused unless `--force` is given: `read`, `search`, `search_read`, `search_count`,

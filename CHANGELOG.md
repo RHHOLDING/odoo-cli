@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-12
+
+A write whose connection broke after it was sent could run twice: the client sent it again on any
+connection error. Changes behaviour on purpose.
+
+### Changed
+- **A request is sent again only when it provably never reached the server.** Retried (as before,
+  max 3 attempts, 2 s apart): the connection could not be opened -- urllib3 `NewConnectionError`
+  (refused), `NameResolutionError`, `ConnectTimeoutError`, `requests.ConnectTimeout`. Every other
+  `ConnectionError` -- aborted, reset, remote disconnected, protocol error, or one without a known
+  reason -- fails at once with `RequestMayHaveRun` (a `requests.ConnectionError`): the request may
+  have run on the server, it was not sent again, check the result before repeating it. A chain that
+  holds both a connect failure and a sent-side error counts as sent. No flag turns this off.
+
 ## [2.2.0] - 2026-11-18
 
 Production showed waits of a minute and more for warehouse users (barcode app) while each request

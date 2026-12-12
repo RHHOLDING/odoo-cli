@@ -9,6 +9,11 @@ from odoo_cli.client import OdooClient, retry_on_network_error
 import requests
 
 
+def _refused():
+    from urllib3.exceptions import MaxRetryError, NewConnectionError
+    return requests.exceptions.ConnectionError(MaxRetryError(None, "/jsonrpc", NewConnectionError(None, "Connection refused")))
+
+
 class TestOdooClientInit:
     """Test OdooClient initialization and configuration."""
 
@@ -98,8 +103,8 @@ class TestRetryDecorator:
         """Test retry decorator recovers after transient failures."""
         mock_func = Mock(
             side_effect=[
-                requests.exceptions.ConnectionError("error"),
-                requests.exceptions.ConnectionError("error"),
+                _refused(),
+                _refused(),
                 "success"
             ]
         )
@@ -114,7 +119,7 @@ class TestRetryDecorator:
 
     def test_retry_exhausts_max_retries(self):
         """Test retry decorator raises after max retries."""
-        mock_func = Mock(side_effect=requests.exceptions.ConnectionError("error"))
+        mock_func = Mock(side_effect=_refused())
 
         @retry_on_network_error(max_retries=3, delay=0.01)
         def test_func():
