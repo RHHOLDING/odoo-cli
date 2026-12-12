@@ -58,6 +58,8 @@ pprint      # Pretty printer
 result = {"key": "value"}
 ```
 
+odoo-cli masks the active profile's secrets in the text it produces itself (errors, diagnostics, agent-info, profile display, relayed server and requests errors); exec does not mask or rewrite what your script prints or returns.
+
 > **Note:** Use `client`, not `env`. This is JSON-RPC, not server-side Python.
 > Code using `env['model']` or `self.env` will fail with a helpful error message.
 

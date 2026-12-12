@@ -12,6 +12,8 @@ Provides everything an LLM needs to start working with Odoo:
 import json as json_lib
 import click
 
+from odoo_cli.redact import scrub, shown_url
+
 
 @click.command('agent-info')
 @click.option('--json', 'output_json', is_flag=True, default=None, help='Output pure JSON (always enabled)')
@@ -61,7 +63,7 @@ def agent_info(ctx, output_json: bool):
         else:
             connection_status = "not_authenticated"
     except Exception as e:
-        connection_status = f"error: {str(e)}"
+        connection_status = f"error: {scrub(e)}"
 
     # Build comprehensive response
     response = {
@@ -74,7 +76,7 @@ def agent_info(ctx, output_json: bool):
         "connection": {
             "status": connection_status,
             "server_version": server_version,
-            "url": client.url if hasattr(client, 'url') else None,
+            "url": shown_url(client.url, getattr(client, 'password', None)) if hasattr(client, 'url') else None,
             "database": client.db if hasattr(client, 'db') else None,
             "user_id": user_id,
         },
@@ -264,6 +266,7 @@ def agent_info(ctx, output_json: bool):
 
         # Error handling
         "error_handling": {
+            "secret_masking": "odoo-cli masks the active profile's secrets in the text it produces itself (errors, diagnostics, agent-info, profile display, relayed server and requests errors); exec does not mask or rewrite what your script prints or returns.",
             "exit_codes": {
                 "0": "Success",
                 "1": "Script or connection failure, an answered Odoo error, a rejected login, or a request that provably never left the machine (error_type execution/connection). A failing call that was not sent did not run, but writes the script made before it stand: check before rerunning a script",

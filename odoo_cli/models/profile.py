@@ -11,6 +11,8 @@ from typing import Dict, Any, Optional, List
 import os
 import yaml
 
+from odoo_cli.redact import shown_url
+
 
 @dataclass
 class Profile:
@@ -45,7 +47,7 @@ class Profile:
         """Convert to dictionary for display."""
         return {
             "name": self.name,
-            "url": self.url,
+            "url": shown_url(self.url, self.password) if mask_password else self.url,
             "db": self.db,
             "username": self.username,
             "password": "***" if mask_password else self.password,

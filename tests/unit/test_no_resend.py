@@ -773,7 +773,7 @@ def test_exec_refuses_a_profile_url_with_userinfo_exit_1_zero_sends(monkeypatch)
 
     sent = []
     monkeypatch.setattr(requests.Session, "send", lambda self, *a, **k: sent.append(a))
-    ctx = CliContext(config={"url": "https://api_user:s3cretpw@example.com", "db": "d", "username": "u", "password": "p",
+    ctx = CliContext(config={"url": "https://api_user:s3cretpw@example.com", "db": "d", "username": "u", "password": "pw-secret1",
                              "_profile": "prod-a"}, json_mode=True, console=Console())
     result = CliRunner().invoke(exec_code, ["--json", "-c", "print(1)"], obj=ctx)
     assert result.exit_code == 1, result.output
@@ -965,7 +965,7 @@ def test_a_malformed_url_with_a_password_leaves_no_part_of_it_in_any_output(url,
 
     sent = []
     monkeypatch.setattr(requests.Session, "send", lambda self, *a, **k: sent.append(a))
-    ctx = CliContext(config={"url": url, "db": "d", "username": "u", "password": "p", "_profile": "prod-a"},
+    ctx = CliContext(config={"url": url, "db": "d", "username": "u", "password": "pw-secret1", "_profile": "prod-a"},
                      json_mode=bool(flags), console=Console())
     result = CliRunner().invoke(exec_code, [*flags, "-c", "print(1)"], obj=ctx)
     everything = result.output + result.stderr + repr(result.exception)

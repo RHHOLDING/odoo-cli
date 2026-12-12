@@ -11,6 +11,7 @@ from odoo_cli.models.context import CliContext
 from odoo_cli.config import PROFILE_SUGGESTION, ProfileNotFoundError, load_config, validate_config
 from odoo_cli.utils.output import output_error
 from odoo_cli.help import print_llm_help
+from odoo_cli.redact import register, scrub
 from rich.console import Console
 
 # Commands that never connect: they still run when the named profile does not exist (to add it,
@@ -76,6 +77,9 @@ def cli(ctx, json, llm_help, force, allow_heavy_query, profile, config, url, db,
     # Initialize context
     console = Console(stderr=True) if not json_mode else Console(file=sys.stderr, stderr=True)
 
+    # Whatever the configuration names (address, password) is scrubbed from every message that leaves the process.
+    register(url, password)
+
     # Load configuration
     profile_error = None
     try:
@@ -98,7 +102,7 @@ def cli(ctx, json, llm_help, force, allow_heavy_query, profile, config, url, db,
         if json_mode:
             error_response = {
                 'success': False,
-                'error': str(e),
+                'error': scrub(e),
                 'error_type': 'connection',
                 'suggestion': 'Check configuration and connection settings'
             }
@@ -106,8 +110,10 @@ def cli(ctx, json, llm_help, force, allow_heavy_query, profile, config, url, db,
             click.echo(json_lib.dumps(error_response))
             sys.exit(1)
         else:
-            console.print(f"[red]✗ Configuration error:[/red] {e}")
+            console.print(f"[red]✗ Configuration error:[/red] {scrub(e)}")
             sys.exit(1)
+
+    register(config_dict.get('url'), config_dict.get('password'))
 
     # Create and store context
     ctx.obj = CliContext(
@@ -146,23 +152,25 @@ def main():
     try:
         cli(standalone_mode=False)
     except click.ClickException as e:
+        e.message = scrub(e.message)  # a usage error repeats what was typed, the password included
         e.show()
         sys.exit(e.exit_code)
     except Exception as e:
         # Handle unexpected errors gracefully
-        import traceback
+        # One scrubbed message and no traceback: the chained exceptions repeat the address and the login.
+        message = scrub(e)
         if '--json' in sys.argv:
             import json
             error_response = {
                 'success': False,
-                'error': str(e),
+                'error': message,
                 'error_type': 'unknown',
-                'details': traceback.format_exc()
+                'details': f"{type(e).__name__}: {message}"
             }
             click.echo(json.dumps(error_response))
             sys.exit(3)
         else:
-            click.echo(f"Error: {e}", err=True)
+            click.echo(f"Error: {message}", err=True)
             sys.exit(3)
 
 

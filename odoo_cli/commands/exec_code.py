@@ -17,6 +17,7 @@ from pprint import pprint
 
 from odoo_cli.client import MAY_HAVE_RUN_ERRORS, request_was_sent
 from odoo_cli.models.context import CliContext
+from odoo_cli.redact import scrub
 from odoo_cli.utils.output import output_json, output_error
 
 # Exit codes: 0 success, 1 connection or script failure, 2 auth, 3 operation; 4 a request that may have run.
@@ -57,41 +58,15 @@ def _detect_env_usage(code: str) -> Tuple[bool, List[dict]]:
 
 
 def _summarize_result(result) -> str:
-    """Generate a brief human-readable summary of the result."""
+    """A status line for the result: its kind and size only, never a value (a script's output stays in the JSON)."""
     if result is None:
         return "executed (no result)"
-
     if isinstance(result, dict):
-        # Try to create a meaningful summary from dict
-        parts = []
-        for key, value in list(result.items())[:4]:  # Max 4 items
-            if isinstance(value, (int, float)):
-                # Format numbers nicely
-                if isinstance(value, float):
-                    parts.append(f"{key}={value:,.2f}")
-                else:
-                    parts.append(f"{key}={value:,}")
-            elif isinstance(value, list):
-                parts.append(f"{key}=[{len(value)} items]")
-            elif isinstance(value, str) and len(value) < 30:
-                parts.append(f"{key}={value!r}")
-        if len(result) > 4:
-            parts.append(f"...+{len(result)-4} more")
-        return ", ".join(parts) if parts else f"dict with {len(result)} keys"
-
+        return f"dict with {len(result)} keys"
     if isinstance(result, list):
         return f"{len(result)} records"
-
-    if isinstance(result, (int, float)):
-        if isinstance(result, float):
-            return f"{result:,.2f}"
-        return f"{result:,}"
-
     if isinstance(result, str):
-        if len(result) > 50:
-            return f"{result[:50]}..."
-        return result
-
+        return f"text, {len(result)} chars"
     return str(type(result).__name__)
 
 
@@ -156,31 +131,15 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
     else:
         code_to_run = inline_code
 
-    # Get authenticated client
+    # One guarded region from the sign-in on: a Ctrl-C after any request of this process was sent is may_have_run,
+    # wherever it lands (the sign-in, the buffers, the script), and no statement sits between the sign-in and the
+    # guard.
+    client = None
+    stdout_capture = stderr_capture = None
     try:
-        client = ctx.client
-    except (Exception, KeyboardInterrupt) as e:
-        # A login whose answer never came was sent and may have been processed: the same exit 4 as any request.
-        if isinstance(e, KeyboardInterrupt) and not request_was_sent():
-            raise
-        may_have_run = isinstance(e, (KeyboardInterrupt, *MAY_HAVE_RUN_ERRORS))
-        if isinstance(e, KeyboardInterrupt):
-            e = INTERRUPTED_MESSAGE
-        if json_mode:
-            output_json({
-                "success": False,
-                "error": str(e),
-                "error_type": "may_have_run" if may_have_run else "connection",
-            })
-        else:
-            click.echo(f"Connection error: {e}")
-        sys.exit(EXIT_MAY_HAVE_RUN if may_have_run else 1)
-
-    stdout_capture = io.StringIO()
-    stderr_capture = io.StringIO()
-
-    # Everything from here on is one guarded region: a Ctrl-C after the login was sent is may_have_run, wherever it lands.
-    try:
+        client = ctx.client  # signs in
+        stdout_capture = io.StringIO()
+        stderr_capture = io.StringIO()
         # Check for common Odoo server-side patterns that won't work via JSON-RPC
         has_env_usage, env_patterns = _detect_env_usage(code_to_run)
         if has_env_usage:
@@ -273,22 +232,35 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
         interrupted = isinstance(e, KeyboardInterrupt)
         if interrupted and not request_was_sent():
             raise
-        stderr_output = stderr_capture.getvalue()
+        stdout_output = stdout_capture.getvalue() if stdout_capture is not None else ""
+        stderr_output = stderr_capture.getvalue() if stderr_capture is not None else ""
         # A request that may have run is no ordinary script failure: its own type and exit code, so a caller
         # need not read the message to learn that the write may have happened.
         may_have_run = interrupted or isinstance(e, MAY_HAVE_RUN_ERRORS)
-        if interrupted:
-            e = INTERRUPTED_MESSAGE
+        message = INTERRUPTED_MESSAGE if interrupted else scrub(e)
 
-        if json_mode:
+        if client is None:
+            # The sign-in itself failed (a login whose answer never came was sent and may have been processed).
+            if json_mode:
+                output_json({
+                    "success": False,
+                    "error": message,
+                    "error_type": "may_have_run" if may_have_run else "connection",
+                })
+            else:
+                click.echo(f"Connection error: {message}")
+        elif json_mode:
             output_json({
                 "success": False,
-                "error": str(e),
+                "error": message,
                 "error_type": "may_have_run" if may_have_run else "execution",
+                "stdout": stdout_output if stdout_output else None,
                 "stderr": stderr_output if stderr_output else None,
             })
         else:
-            click.echo(f"Execution error: {e}", err=True)
+            if stdout_output:
+                click.echo(stdout_output, nl=False)
+            click.echo(f"Execution error: {message}", err=True)
             if stderr_output:
-                click.echo(stderr_output, err=True)
+                click.echo(stderr_output, nl=False, err=True)
         sys.exit(EXIT_MAY_HAVE_RUN if may_have_run else 1)
