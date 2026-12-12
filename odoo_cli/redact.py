@@ -8,9 +8,10 @@ configured address, in raw, percent-encoded and percent-decoded spelling), plus 
 redaction that fails yields a fixed safe text and never changes an exit code or an error class.
 """
 
+import functools
 import re
 import urllib.parse
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, Optional, Set, Tuple
 
 import requests
 
@@ -47,22 +48,24 @@ def display_url(url: Any) -> str:
         return INVALID_URL
 
 
-def _spellings(value: str) -> Set[str]:
+@functools.lru_cache(maxsize=256)
+def _spellings(value: str) -> FrozenSet[str]:
     """A value as given, percent-decoded and percent-encoded. A spelling that cannot be built is skipped."""
     out = {value}
     for make in (urllib.parse.unquote, urllib.parse.unquote_plus,
                  lambda v: urllib.parse.quote(v, safe="", errors="surrogatepass"),
                  lambda v: urllib.parse.quote(v, safe="/:@=&", errors="surrogatepass"),
                  lambda v: urllib.parse.quote_plus(v, safe="", errors="surrogatepass"),
-                 lambda v: requests.utils.requote_uri(v)):
+                 requests.utils.requote_uri):
         try:
             out.add(make(value))
         except Exception:
             pass
-    return {s for s in out if s}
+    return frozenset(s for s in out if s)
 
 
-def _url_pieces(url: str) -> Dict[str, str]:
+@functools.lru_cache(maxsize=32)
+def _url_pieces(url: str) -> Tuple[Tuple[str, str], ...]:
     """{literal: replacement} for one configured address, by plain string work (no parser to disagree or raise)."""
     url = url.strip()
     rest, _, fragment = url.partition("#")
@@ -76,8 +79,9 @@ def _url_pieces(url: str) -> Dict[str, str]:
             pieces[form] = shown
         try:  # how requests and urllib3 print it (percent-escapes normalised)
             for suffix in ("", "/jsonrpc"):
-                pieces[requests.Request("POST", base + suffix).prepare().url] = shown
-                prepared = urllib.parse.urlsplit(requests.Request("POST", base + suffix).prepare().url)
+                prepared_url = requests.Request("POST", base + suffix).prepare().url
+                pieces[prepared_url] = shown
+                prepared = urllib.parse.urlsplit(prepared_url)
                 for part in (prepared.query, prepared.fragment):
                     if part:
                         pieces[part] = "<redacted>"
@@ -85,9 +89,9 @@ def _url_pieces(url: str) -> Dict[str, str]:
             pass
     for value, replacement in ((userinfo, "***"), (userinfo.partition(":")[2], "***"), (query, "<redacted>"),
                                (fragment, "<redacted>")):
-        for form in _spellings(value) if value else ():
+        for form in _spellings(value):
             pieces[form] = replacement
-    return pieces
+    return tuple(pieces.items())
 
 
 def register(url: Optional[str], password: Optional[str]) -> None:
