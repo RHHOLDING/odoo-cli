@@ -15,7 +15,7 @@ from typing import Optional, Tuple, List
 from datetime import datetime, date, timedelta
 from pprint import pprint
 
-from odoo_cli.client import RequestMayHaveRun
+from odoo_cli.client import RequestMayHaveRun, ServerStillRunningTimeout
 from odoo_cli.models.context import CliContext
 from odoo_cli.utils.output import output_json, output_error
 
@@ -263,7 +263,7 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
         stderr_output = stderr_capture.getvalue()
         # A request that may have run is no ordinary script failure: its own type and exit code, so a caller
         # need not read the message to learn that the write may have happened.
-        may_have_run = isinstance(e, RequestMayHaveRun)
+        may_have_run = isinstance(e, (RequestMayHaveRun, ServerStillRunningTimeout))
 
         if json_mode:
             output_json({

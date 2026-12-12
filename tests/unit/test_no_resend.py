@@ -5,6 +5,7 @@ would run twice), so it is raised at once.
 """
 
 import http.client
+import io
 import json
 import ssl
 from types import SimpleNamespace
@@ -184,3 +185,116 @@ def test_exec_json_gives_a_request_that_may_have_run_its_own_error_type_and_exit
     # an ordinary script failure keeps the old type and exit code
     other = CliRunner().invoke(exec_code, ["--json", "-c", "raise ValueError('x')"], obj=SimpleNamespace(client=object(), json_mode=True))
     assert other.exit_code == 1 and json.loads(other.output)["data"]["error_type"] == "execution"
+
+
+class ScriptedAdapter(requests.adapters.HTTPAdapter):
+    """A transport that answers from a list and records every request, so requests' own redirect logic runs."""
+
+    def __init__(self, answers):
+        super().__init__()
+        self.answers = list(answers)
+        self.sent = []
+
+    def send(self, request, **kwargs):
+        self.sent.append(request)
+        status, headers, body = self.answers.pop(0) if self.answers else (200, {}, b'{"jsonrpc": "2.0", "id": 1, "result": 7}')
+        response = requests.Response()
+        response.status_code = status
+        response.headers.update(headers)
+        response._content = body
+        response.url = request.url
+        response.request = request
+        response.raw = io.BytesIO(body)
+        return response
+
+
+def adapter_client(answers, monkeypatch):
+    client = OdooClient(url="https://example.com", db="demo", username="u", password="secret", timeout=5)
+    adapter = ScriptedAdapter(answers)
+    client.session.mount("https://", adapter)
+    client.session.mount("http://", adapter)
+    monkeypatch.setattr(client_module.time, "sleep", lambda _s: None)
+    return client, adapter
+
+
+def test_a_307_on_login_is_not_followed_and_the_credentials_are_sent_once(monkeypatch):
+    client, adapter = adapter_client([(307, {"Location": "https://elsewhere.example/jsonrpc"}, b"")], monkeypatch)
+    with pytest.raises(ConnectionError, match="307"):
+        client.connect()
+    assert len(adapter.sent) == 1
+    assert adapter.sent[0].url.startswith("https://example.com/")
+
+
+def test_a_307_with_a_malformed_location_exits_4(monkeypatch):
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    client, adapter = adapter_client([(307, {"Location": "http://[::1"}, b"")], monkeypatch)
+    client.uid = 2
+    with pytest.raises(RequestMayHaveRun):
+        client.search("res.partner", [])
+    assert len(adapter.sent) == 1
+    client, adapter = adapter_client([(307, {"Location": "http://[::1"}, b"")], monkeypatch)
+    client.uid = 2
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "client.search('res.partner', [])"], obj=SimpleNamespace(client=client, json_mode=True))
+    assert result.exit_code == 4, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "may_have_run"
+
+
+@pytest.mark.parametrize("body", [
+    b"not json at all",
+    b"<html><body>502 Bad Gateway</body></html>",
+    b'{"jsonrpc": "2.0", "id": 1, "res',
+    b'{"status": "queued"}',
+    b"[1, 2, 3]",
+], ids=["not-json", "html", "short-body", "no-result-no-error", "not-an-object"])
+def test_an_answer_that_is_not_a_json_rpc_answer_may_have_run(body, monkeypatch):
+    client, adapter = adapter_client([(200, {}, body)], monkeypatch)
+    client.uid = 2
+    with pytest.raises(RequestMayHaveRun, match="not a JSON-RPC answer"):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert len(adapter.sent) == 1
+
+
+def test_a_json_rpc_answer_with_a_null_result_is_an_answer(monkeypatch):
+    client, _ = adapter_client([(200, {}, b'{"jsonrpc": "2.0", "id": 1, "result": null}')], monkeypatch)
+    client.uid = 2
+    assert client.execute("res.partner", "write", [[1], {"name": "x"}]) is None
+
+
+def test_a_connect_timeout_chained_from_a_protocol_error_is_not_retried(monkeypatch):
+    try:
+        try:
+            raise ProtocolError("Connection aborted.", http.client.RemoteDisconnected("closed"))
+        except ProtocolError as sent:
+            raise requests.exceptions.ConnectTimeout(MaxRetryError(None, "/jsonrpc", ConnectTimeoutError(None, "connect timed out"))) from sent
+    except requests.exceptions.ConnectTimeout as error:
+        wrapped = error
+    client, calls = make_client([wrapped], monkeypatch)
+    with pytest.raises(RequestMayHaveRun):
+        client.execute("res.partner", "write", [[1], {"name": "x"}])
+    assert len(calls) == 1
+
+
+def test_a_refusal_inside_the_handler_of_an_earlier_read_timeout_is_retried(monkeypatch):
+    try:
+        try:
+            raise requests.exceptions.ReadTimeout("read timed out")
+        except requests.exceptions.ReadTimeout:
+            raise urllib3_refused()
+    except requests.exceptions.ConnectionError as error:
+        refusal = error
+    assert isinstance(refusal.__context__, requests.exceptions.ReadTimeout)
+    client, calls = make_client([refusal], monkeypatch)
+    assert client.search("res.partner", []) == [7]
+    assert len(calls) == 2
+
+
+def test_a_read_timeout_in_exec_json_exits_4_like_a_request_that_may_have_run():
+    from click.testing import CliRunner
+    from odoo_cli.commands.exec_code import exec_code
+
+    result = CliRunner().invoke(exec_code, ["--json", "-c", "from odoo_cli.client import ServerStillRunningTimeout\nraise ServerStillRunningTimeout('no answer')"],
+                                obj=SimpleNamespace(client=object(), json_mode=True))
+    assert result.exit_code == 4, result.output
+    assert json.loads(result.output)["data"]["error_type"] == "may_have_run"

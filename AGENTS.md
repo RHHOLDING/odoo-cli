@@ -53,7 +53,7 @@ a warehouse scanner then waits for a free worker (18.11.2026: waits of a minute 
 - **No heavy searches between 05 and 10 UTC** (picking hours).
 - On production the client refuses the first two before sending them (`HeavyQueryRefused`). The
   global flag `--allow-heavy-query` (or `ODOO_CLI_ALLOW_HEAVY_QUERY=1`) runs one on purpose.
-- A read timeout is not retried (`ServerStillRunningTimeout`): the server is still running the call (a connect timeout is retried: nothing was sent). A connection that broke after sending is not either (`RequestMayHaveRun`): check the result before repeating a write. A truncated or undecodable answer, and a 3xx answer (redirects are never followed), raise it too. `exec --json` reports it as `error_type: may_have_run` with exit code 4 (0 success, 1 connection or script failure, 2 auth, 3 operation). Do
+- A read timeout is not retried (`ServerStillRunningTimeout`): the server is still running the call (a connect timeout is retried: nothing was sent). A connection that broke after sending is not either (`RequestMayHaveRun`): check the result before repeating a write. A truncated or undecodable answer, and a 3xx answer (redirects are never followed), raise it too. `exec --json` reports it, and a read timeout, as `error_type: may_have_run` with exit code 4 (1 script or login failure, 2 unknown profile, 3 operation refused). A request is sent again only when the connection to Odoo could not be opened. Once a request may have reached Odoo, every failure that is not a valid JSON-RPC answer ends with exit 4 (error_type may_have_run) and the request is not sent again. Do
   not resend it at once; narrow it or raise `--timeout`.
 
 ## Client API

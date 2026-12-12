@@ -11,24 +11,29 @@ A write whose connection broke after it was sent could run twice: the client sen
 connection error. Changes behaviour on purpose.
 
 ### Changed
-- **A request is sent again only when it provably never reached the server.** Retried (as before,
-  max 3 attempts, 2 s apart): the connection could not be opened -- urllib3 `NewConnectionError`
+- **A request is sent again only when the connection to Odoo could not be opened. Once a request may have reached Odoo, every failure that is not a valid JSON-RPC answer ends with exit 4 (error_type may_have_run) and the request is not sent again.** Retried (as before, max 3 attempts, 2 s apart): urllib3 `NewConnectionError`
   (refused), `NameResolutionError`, `ConnectTimeoutError`, `requests.ConnectTimeout`. Every other
   `ConnectionError` -- aborted, reset, remote disconnected, protocol error, or one without a known
   reason -- fails at once with `RequestMayHaveRun` (a `requests.ConnectionError`): the request may
-  have run on the server, it was not sent again, check the result before repeating it. A chain that
-  holds both a connect failure and a sent-side error counts as sent. No flag turns this off. The chain is
-  read along `args`, `reason` and the explicit `__cause__` only, never the implicit `__context__` (an
-  earlier handled error says nothing about this request), and a never-sent marker ends its branch: urllib3
-  chains `NewConnectionError` from the socket's `ConnectionRefusedError`, which is the same refusal and is retried.
-- **A redirect is never followed.** JSON-RPC needs none, and following a 307/308 would send the POST again
-  to another address. Every POST is sent with `allow_redirects=False`; a 3xx answer raises `RequestMayHaveRun`
-  naming the status and the `Location`, and says the redirect was not followed and the request may have run.
-- **A truncated or undecodable answer raises `RequestMayHaveRun`** (`ChunkedEncodingError`,
-  `ContentDecodingError`): the request was sent and may have run.
-- **`odoo-cli exec --json` reports `RequestMayHaveRun` as `error_type: "may_have_run"` with exit code 4**
-  (until now `execution`, exit 1, like any script failure). Existing codes: 0 success, 1 connection or script
-  failure, 2 auth, 3 operation; 4 is new.
+  have run on the server, it was not sent again, check the result before repeating it. The explicit error chain
+  (`args`, `reason`, `__cause__`; never the implicit `__context__`) is read whole: any sent-side marker in it
+  (protocol error, read timeout, bad or undecodable body, an `http.client` error) means it may have run, also one a
+  connect failure was chained from; a builtin socket error beneath a never-sent marker is the same refusal and is ignored
+  (urllib3 chains `NewConnectionError` from `ConnectionRefusedError`, which is retried). The read-timeout check
+  reads the same chain. No flag turns this off.
+- **A redirect is never followed, on any request.** JSON-RPC needs none, and following a 307/308 would send the body (a
+  login's credentials, a write) again to another address. Login and every RPC are sent with `allow_redirects=False`; a 3xx
+  on login fails naming the status and the `Location` (exit 1, `connection`); a 3xx on an RPC raises `RequestMayHaveRun`.
+- **Whatever cannot be read after the send may have run.** `ChunkedEncodingError`, `ContentDecodingError`, an error while
+  the response is built (a malformed `Location` that requests parses even with redirects off), a body that is not JSON
+  (HTML gateway page, short body), a JSON body that is no object or holds neither `result` nor `error`: all raise
+  `RequestMayHaveRun`. A JSON-RPC answer with `result: null` is an answer.
+- **`odoo-cli exec --json` reports `RequestMayHaveRun` and `ServerStillRunningTimeout` as `error_type: "may_have_run"`
+  with exit code 4** (until now `execution`, exit 1, like any script failure), so a caller that uses exit 4 as "do not
+  repeat" also stops on a read timeout whose write may still be running. The answer is wrapped as before:
+  `{"success": true, "data": {"success": false, "error_type": "may_have_run", ...}}`. Exit codes of `exec`: 0 success; 1
+  script failure, and a connection or login failure before the script runs (rejected credentials are exit 1, `connection`); 2 an
+  unknown profile (`profile_not_found`, before any connection); 3 an operation refused (e.g. `env` used in a script); 4 may have run.
 
 ## [2.2.0] - 2026-11-18
 
