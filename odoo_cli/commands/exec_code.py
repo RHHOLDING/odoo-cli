@@ -274,7 +274,7 @@ def exec_code(ctx: CliContext, script: Optional[str], inline_code: Optional[str]
         interrupted = isinstance(e, KeyboardInterrupt)
         if interrupted and not request_was_sent():
             raise
-        stderr_output = stderr_capture.getvalue() if stderr_capture else ""
+        stderr_output = stderr_capture.getvalue() if stderr_capture is not None else ""
         # A request that may have run is no ordinary script failure: its own type and exit code, so a caller
         # need not read the message to learn that the write may have happened.
         may_have_run = interrupted or isinstance(e, MAY_HAVE_RUN_ERRORS)

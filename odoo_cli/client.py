@@ -400,13 +400,10 @@ class OdooClient:
                 f"Request not sent: the Odoo URL of {where} carries credentials "
                 f"(user:password@host). Remove them from the URL and set the profile's username and password instead."
             )
+        # A url the parser or requests cannot take (a bad port, no host) is refused here with a fixed message: their
+        # own errors repeat the whole url, query included.
         try:
             parsed_url = urllib.parse.urlparse(url)
-        except ValueError:  # the parser's message may repeat the url
-            raise RequestNotSent(f"Request not sent: the Odoo URL of {where} is not a valid URL.") from None
-        # Anything requests cannot prepare (a bad port, no host) is refused here with a fixed message: its own
-        # error repeats the whole url, query included.
-        try:
             parsed_url.port  # raises ValueError for a bad port
             if not parsed_url.hostname:
                 raise ValueError("no host")
