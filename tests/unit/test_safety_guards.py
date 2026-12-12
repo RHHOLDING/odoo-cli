@@ -40,7 +40,7 @@ def readonly_client(readonly=True):
         calls.append(json["params"]["args"][4])
         return FakeResponse()
 
-    client.session.get_adapter = lambda url: SimpleNamespace(send=post)
+    client.session.send = post
     return client, calls
 
 
@@ -83,7 +83,7 @@ class TestReadonlyGuard:
                 "params": {"service": "db", "method": "drop", "args": ["master", "demo"]}}
         with pytest.raises(PermissionError, match="db.drop"):
             client._jsonrpc_call(drop)
-        client.session.get_adapter = lambda url: SimpleNamespace(send=lambda prepared, **kw: calls.append(_decode(prepared.body)["params"]["method"]) or FakeResponse())
+        client.session.send = lambda prepared, **kw: calls.append(_decode(prepared.body)["params"]["method"]) or FakeResponse()
         client._jsonrpc_call({**drop, "params": {"service": "db", "method": "list", "args": []}})
         assert calls == ["list"]
 

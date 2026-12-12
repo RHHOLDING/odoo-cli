@@ -7,57 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.3.0] - 2026-12-12
 
-**odoo-cli no longer sends any write twice: only the listed read methods are retried; every other call is sent once, exit 1 when it provably never left, exit 4 (may_have_run) otherwise.**
-
-A write whose connection broke after it was sent could run twice: the client sent it again on any
-connection error. Changes behaviour on purpose.
+**Behaviour change: no automatic retry. Every call is sent once, reads and login included.** 2.2.0 sent a request again
+after a `ConnectionError`, also after the request had left, so a write whose connection broke after it was sent could run
+twice. A failure that provably never left the machine (connection refused, name not resolved, connect timeout, request not
+built) now exits 1 (`RequestNotSent`); everything else after the send is `RequestMayHaveRun`, exit 4: it may have run, check
+the result before repeating it. Read retry comes back in 2.4 with its own design. No flag turns this off.
 
 ### Added
 - `odoo-cli --version` prints `odoo-cli <version>` (the version of the package the running process imported) and exits 0. It is eager: no profile, config file or network is read.
 
 ### Changed
-- **odoo-cli no longer sends any write twice: only the listed read methods are retried; every other call is sent once, exit 1 when it provably never left, exit 4 (may_have_run) otherwise.** Retried (3 attempts, 2 s apart, only after a connection failure before any answer arrived; once a response exists -- a truncated or undecodable body, a 3xx, anything -- nothing is sent again): `common` `version`, `login`, `authenticate`; `object` `execute_kw`/`execute` with the model method `search`, `search_read`, `read`, `search_count`, `fields_get`, `name_search`, `read_group`, `check_access_rights` (decided from the outgoing payload by `is_read_call`; an unknown or unparsable call is a write). A read timeout is never retried, also for a read. A write is sent exactly once: if the exception chain proves that the connection could not be opened
-  (urllib3 `NewConnectionError`, `NameResolutionError`, `ConnectTimeoutError`, `requests.ConnectTimeout`, and no sent-side
-  marker), it fails with `RequestNotSent` (`exec`: `error_type "execution"`, exit 1); every other failure is
-  `RequestMayHaveRun` (a `requests.ConnectionError`: aborted, reset, remote disconnected, protocol error, one without a known
-  reason; `exec`: exit 4). The explicit error chain (`args`, `reason`, `__cause__`; never the implicit `__context__`) only
-  labels the failure, it never decides another send: any sent-side marker in it (protocol error, read timeout, bad or
-  undecodable body, an `http.client` error) means it may have run, also one a connect failure was chained from. A builtin
-  socket error beneath a never-sent marker is the same refusal and is ignored; the chain is walked by path, so the same
-  error reached beside a marker still counts. No flag turns this off.
-- **The request is serialized once; read or write is decided from that body with a strict shape, and a retry never re-uses a
-  prepared request.** The body is one immutable string. The allowlist reads it parsed back: `common` `version` (no args),
-  `login` (3 args), `authenticate` (4 args), or `object` `execute_kw` (db, uid, password, model, method, positional-args
-  list, optional kwargs object) / `execute` with an allowlisted model method; any other shape, or anything that does not
-  parse, is a write. Every attempt builds a new request from the body and sends it straight through the session's adapter
-  (no redirect handling, no response hooks), so nothing prepared, mutated or hooked in an earlier attempt is sent again, a
-  payload changed after a failed attempt cannot turn a read into repeated writes, and a malformed `Location` is not parsed.
-  Only a `ConnectionError` raised before any response existed is retried (reads only); anything once a response exists
-  (a truncated or undecodable body, a 3xx, a status other than 200, an invalid answer) is `RequestMayHaveRun` (exit 4) and
-  not sent again, also for a read and for login. A read that keeps failing says how often it was sent. An unusable url or a
-  scheme without an adapter fails before sending: `RequestNotSent`, exit 1. Login goes through the same path and the same
-  answer check: HTTP 200, `jsonrpc` 2.0, the request's `id` (same type: `true` is not `1`), exactly one of `result` or an
-  `error` object. A request that is not a JSON object is refused before sending.
-- **A redirect is never followed, on any request.** JSON-RPC needs none, and following a 307/308 would send the body (a
-  login's credentials, a write) again to another address. Login and every RPC are sent with `allow_redirects=False`; a 3xx
-  on login fails naming the status and the `Location` (exit 1, `connection`); a 3xx on an RPC raises `RequestMayHaveRun`.
-- **Whatever cannot be read after the send may have run.** `ChunkedEncodingError`, `ContentDecodingError`, an error while
-  the response is built (a malformed `Location` that requests parses even with redirects off), a body that is not JSON
-  (HTML gateway page, short body), nested deeper than the decoder reads (`RecursionError`), or not a valid answer to
-  this request: all raise `RequestMayHaveRun`. A valid answer is HTTP 200 with a JSON object holding `"jsonrpc": "2.0"`,
-  the request's `id`, and exactly one of `result` (any value, `null` included) or `error` as an object. A body that
-  looks like an answer on another status (a 502 with `result`), the wrong id, `"error": null` and `result` together
-  with `error` are not answers.
-- **A request that cannot be built is never "may have run".** The body is encoded with `allow_nan=False` and the request
-  prepared before anything is sent; a NaN in the params or an unusable url raises `RequestNotSent` (`exec`: `error_type
-  "execution"`, exit 1, "request not sent").
-- **A login whose answer times out is `may_have_run` too** (exit 4, `ServerStillRunningTimeout`), like any request that was sent.
+- **The exception chain only labels a failure, it never decides a send.** A `ConnectionError` is `RequestNotSent` only when the
+  explicit chain (`args`, `reason`, `__cause__`; never the implicit `__context__`) shows a never-sent marker
+  (urllib3 `NewConnectionError`, `NameResolutionError`, `ConnectTimeoutError`, `requests.ConnectTimeout`) and no sent-side
+  marker (protocol error, read timeout, bad or undecodable body, an `http.client` error), also none a connect failure was
+  chained from, and no response is attached to it. A builtin socket error beneath a never-sent marker is the same refusal and
+  is ignored; the chain is walked by path, so the same error reached beside a marker still counts.
+- **The request is serialized once** (`allow_nan=False`, so a NaN in the params is `RequestNotSent`, exit 1) and sent as one
+  prepared request through the session, so cookies a gateway sets are kept for the next call. An unusable url or a scheme
+  without an adapter fails before sending (`RequestNotSent`). A request that is not a JSON object is refused before sending.
+- **A redirect is never followed, on any request, and is `RequestMayHaveRun`** (login included; exit 4): JSON-RPC needs none, and
+  following a 307/308 would send the body (a login's credentials, a write) again to another address. A malformed `Location`
+  is the same error.
+- **Whatever cannot be read after the send may have run.** A broken or undecodable body, an error while the response is built,
+  a body that is not JSON, nested deeper than the decoder reads, or not a valid answer to this request raises
+  `RequestMayHaveRun`. A valid answer is HTTP 200 with a JSON object holding `"jsonrpc": "2.0"`, the request's `id` (same
+  type: `true` is not `1`) and exactly one of `result` (any value, `null` included) or `error` as an object. A body that looks
+  like an answer on another status (a 502 with `result`), the wrong id, `"error": null` and `result` together with `error`
+  are not answers. Login goes through the same check.
+- **A read timeout is `ServerStillRunningTimeout`, also for the login** (exit 4): the server keeps running the call and holds
+  a worker until it finishes.
 - **`odoo-cli exec --json` reports `RequestMayHaveRun` and `ServerStillRunningTimeout` as `error_type: "may_have_run"`
-  with exit code 4** (until now `execution`, exit 1, like any script failure), so a caller that uses exit 4 as "do not
-  repeat" also stops on a read timeout whose write may still be running. The answer is wrapped as before:
+  with exit code 4** (until now `execution`, exit 1, like any script failure). The answer is wrapped as before:
   `{"success": true, "data": {"success": false, "error_type": "may_have_run", ...}}`. Exit codes of `exec`: 0 success; 1
-  script failure, a request that provably never left (`RequestNotSent`), and a connection or login failure before the script runs (rejected credentials are exit 1, `connection`); 2 an
-  unknown profile (`profile_not_found`, before any connection); 3 an operation refused (e.g. `env` used in a script); 4 may have run.
+  script failure, a request that provably never left (`RequestNotSent`), and a connection failure or rejected credentials
+  before the script runs (`connection`); 2 an unknown profile (`profile_not_found`, before any connection); 3 an operation
+  refused (e.g. `env` used in a script); 4 may have run (a login that was sent included).
+
+### Removed
+- The automatic retry of 2.2.0 (3 attempts, 2 s apart) and with it the read allowlist that an interim 2.3.0 design used.
 
 ## [2.2.0] - 2026-11-18
 

@@ -1,17 +1,15 @@
 """
-A read timeout is not retried (the server keeps running the call), a refused connection is; known
+A read timeout is not retried (the server keeps running the call), a refused connection is not either (nothing is retried); known
 whole-table scans are refused on production unless allowed.
 """
 
 import datetime
 
 import pytest
-from types import SimpleNamespace
 import requests
 from urllib3.exceptions import ReadTimeoutError
 from click.testing import CliRunner
 
-import odoo_cli.client as client_module
 from odoo_cli.client import (ALLOW_HEAVY_ENV, HeavyQueryRefused, OdooClient, ServerStillRunningTimeout,
                              heavy_query_reason)
 
@@ -48,9 +46,7 @@ def make_client(db="demo", readonly=False, raises=None, monkeypatch=None):
             raise errors.pop(0)
         return FakeResponse()
 
-    client.session.get_adapter = lambda url: SimpleNamespace(send=post)
-    if monkeypatch is not None:
-        monkeypatch.setattr(client_module.time, "sleep", lambda _s: None)
+    client.session.send = post
     return client, calls
 
 
@@ -70,17 +66,21 @@ class TestTimeoutIsNotRetried:
             client.search_read("res.partner", [])
         assert len(calls) == 1
 
-    def test_a_refused_connection_is_still_retried(self, monkeypatch):
+    def test_a_refused_connection_is_sent_once_and_refused_as_not_sent(self, monkeypatch):
         from urllib3.exceptions import MaxRetryError, NewConnectionError
+        from odoo_cli.client import RequestNotSent
         refused = requests.exceptions.ConnectionError(MaxRetryError(None, "/jsonrpc", NewConnectionError(None, "refused")))
-        client, calls = make_client(raises=[refused], monkeypatch=monkeypatch)
-        assert client.search_read("res.partner", [], ["name"]) == []
-        assert len(calls) == 2
+        client, calls = make_client(raises=[refused, refused], monkeypatch=monkeypatch)
+        with pytest.raises(RequestNotSent):
+            client.search_read("res.partner", [], ["name"])
+        assert len(calls) == 1
 
-    def test_a_connect_timeout_never_reached_the_server_and_is_retried(self, monkeypatch):
+    def test_a_connect_timeout_never_reached_the_server_and_is_not_retried(self, monkeypatch):
+        from odoo_cli.client import RequestNotSent
         client, calls = make_client(raises=[requests.exceptions.ConnectTimeout("no route")], monkeypatch=monkeypatch)
-        assert client.search_count("res.partner", []) == []
-        assert len(calls) == 2
+        with pytest.raises(RequestNotSent):
+            client.search_count("res.partner", [])
+        assert len(calls) == 1
 
 
 class TestHeavyQueryGuard:
