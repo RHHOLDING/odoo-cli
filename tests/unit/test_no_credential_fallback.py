@@ -63,6 +63,7 @@ def home(tmp_path, sinks):
         '    db: main_db\n'
         '    username: main-user\n'
         f'    password: {PROFILE_SECRET}\n'
+        '    verify_ssl: false\n'
         '  other:\n'
         f'    url: {url}\n'
         '    db: other_db\n'
@@ -95,11 +96,14 @@ def test_a_profile_without_credentials_sends_no_other_secret(home, sinks, profil
     assert _leaked(sinks, PROFILE_SECRET, ENV_SECRET) == []
 
 
-def test_an_unreadable_profile_file_does_not_fall_back_to_dotenv(home, sinks):
-    (home / '.config' / 'odoo-cli' / 'config.yaml').write_text('profiles: [unclosed\n')
+@pytest.mark.parametrize('content', ['profiles: [unclosed\n', 'profiles:\n  main: null\n', 'false\n'])
+def test_an_unreadable_profile_file_does_not_fall_back_to_dotenv(home, sinks, content):
+    (home / '.config' / 'odoo-cli' / 'config.yaml').write_text(content)
     result = _run(home, '--json', 'exec', '-c', 'result = 1')
     assert result.returncode != 0
+    assert 'Profile configuration could not be read' in result.stdout
     assert _leaked(sinks, PROFILE_SECRET, ENV_SECRET) == []
+    assert _run(home, '--json', 'config', 'list').returncode == 0  # offline commands still run
 
 
 def test_the_default_profile_still_connects_with_its_own_password(home, sinks):
@@ -122,11 +126,46 @@ def library(home, monkeypatch):
     return get_odoo_client
 
 
-@pytest.mark.parametrize('server, db', [('other', 'main_db'), ('main', 'another_db')])
-def test_a_library_call_for_another_server_or_database_takes_no_configured_credentials(library, sinks, server,
-                                                                                       db):
+@pytest.mark.parametrize('target', [
+    {'server': 'other', 'db': 'main_db'},
+    {'server': 'main', 'db': 'another_db'},
+    {'db': 'another_db'},                      # no url: the configured server, but another database
+    {'server': 'main', 'suffix': '/proxy', 'db': 'main_db'},
+    {'server': 'main', 'suffix': '/?route=b', 'db': 'main_db'},
+])
+def test_a_library_call_for_another_server_or_database_takes_no_configured_credentials(library, sinks, target):
+    kwargs = {'db': target['db'], 'username': 'someone'}
+    if 'server' in target:
+        kwargs['url'] = sinks[target['server']][0] + target.get('suffix', '')
     with pytest.raises(ValueError, match='password'):
-        library(url=sinks[server][0], db=db, username='someone')
+        library(**kwargs)
+    assert _leaked(sinks, PROFILE_SECRET, ENV_SECRET) == []
+
+
+def test_an_explicitly_empty_url_does_not_select_the_configured_server(library, sinks):
+    with pytest.raises(ValueError, match='url'):
+        library(url='', db='main_db', username='someone', password='caller-secret')
+    assert _leaked(sinks, 'caller-secret') == []
+
+
+def test_tls_settings_of_the_configuration_stay_with_its_server(library, sinks, monkeypatch):
+    from odoo_cli.client import OdooClient
+    monkeypatch.setattr(OdooClient, 'connect', lambda self: None)
+    assert library(url=sinks['other'][0], db='main_db', username='u', password='p').verify_ssl is True
+
+
+@pytest.mark.parametrize('a, b, same', [
+    ('https://odoo.example', 'odoo.example', True),
+    ('https://odoo.example', 'HTTPS://Odoo.Example:443/', True),
+    ('https://odoo.example', 'http://odoo.example', False),
+    ('https://odoo.example', 'https://odoo.example:8443', False),
+    ('https://odoo.example', 'https://odoo.example/b', False),
+    ('https://odoo.example', 'https://odoo.example?db=b', False),
+    ('https://odoo.example', 'https://evil.example#odoo.example', False),
+])
+def test_server_key(a, b, same):
+    from odoo_cli.client import _server_key
+    assert (_server_key(a) == _server_key(b)) is same
 
 
 @pytest.mark.parametrize('kwargs', [

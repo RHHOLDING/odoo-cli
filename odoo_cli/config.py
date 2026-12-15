@@ -40,6 +40,17 @@ class ProfileNotFoundError(ValueError):
         )
 
 
+class ProfileConfigUnreadable(ProfileNotFoundError):
+    """The profile config file exists but cannot be read or has an invalid structure."""
+
+    def __init__(self, reason: str):
+        ValueError.__init__(
+            self,
+            f"Profile configuration could not be read ({reason}). Nothing was run: an unreadable profile "
+            f"configuration never falls back to .env settings."
+        )
+
+
 # Maximum levels to search up for .env files
 MAX_PARENT_SEARCH_LEVELS = 5
 
@@ -202,18 +213,18 @@ def load_config(
     # an explicit --profile "" (an unset shell variable) is a name like any other.
     profile_name = profile if profile is not None else (os.getenv('ODOO_PROFILE') or None)
 
+    # A profile file that exists but cannot be read must not leave the .env settings in charge: they may
+    # belong to another server than the default profile. Offline commands still run (as for an unknown profile).
+    load_error = getattr(get_profile_manager(), 'load_error', None)
+    if load_error:
+        raise ProfileConfigUnreadable(load_error)
+
     # A named profile must exist: falling back to .env or the default profile would run the command
     # against a different database than the one asked for.
     if profile_name is not None:
         known = get_profile_manager().list_profiles()
         if profile_name not in known:
             raise ProfileNotFoundError(profile_name, known)
-
-    # A profile file that exists but cannot be read must not leave the .env settings in charge: they may
-    # belong to another server than the default profile.
-    load_error = getattr(get_profile_manager(), 'load_error', None)
-    if load_error:
-        raise ValueError(f"Profile configuration could not be read: {load_error}")
 
     # Always try to load a profile (get_config will auto-select default if profile_name is None)
     try:

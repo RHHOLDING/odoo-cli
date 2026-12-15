@@ -357,9 +357,6 @@ class OdooClient:
             verify_ssl: Whether to verify SSL certificates (default: True)
             readonly: If True, block all write operations (default: False)
             profile: Name of the profile the settings came from, for error messages only
-        config_fallback: Fill values the caller left out from the configuration. The CLI passes False: it hands
-            over everything it resolved from one profile, and a second load would resolve the default profile.
-            Configured credentials are only used for the configured server (same url and database).
         """
         # Ensure URL has a protocol
         if not re.match(r"^https?://", url, re.IGNORECASE):
@@ -1018,17 +1015,26 @@ class OdooClient:
         return self.search_read('hr.leave', domain, fields, limit=limit, context=context)
 
 
-def _server_key(url: Optional[str]) -> Optional[Tuple[str, str, str]]:
-    """Scheme and host (case-insensitive) plus path (case-sensitive) of ``url``, ignoring a trailing slash.
+def _server_key(url: Optional[str]) -> Optional[Tuple[str, ...]]:
+    """What decides where a request to ``url`` goes: scheme and host case-insensitive (``https://`` assumed
+    as OdooClient does, default port dropped), path, query and fragment exact, a trailing slash ignored.
 
     None for a url that cannot be parsed: it matches nothing (and the parser's message, which may quote a
     password in the url, is never shown).
     """
+    text = str(url or '')
+    if '://' not in text:
+        text = 'https://' + text
     try:
-        parts = urllib.parse.urlsplit(str(url or '').strip())
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
     except ValueError:
         return None
-    return parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip('/')
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or '').lower()
+    if port is not None and port != {'https': 443, 'http': 80}.get(scheme):
+        host = f'{host}:{port}'
+    return scheme, parts.username or '', host, parts.path.rstrip('/'), parts.query, parts.fragment
 
 
 def get_odoo_client(
@@ -1069,13 +1075,14 @@ def get_odoo_client(
 
     complete = all([url, db, username, password]) and readonly is not None
     config = load_config() if config_fallback and not complete else {}
-    key = _server_key(url) if url else None
-    own_server = not url or (key is not None and key == _server_key(config.get('url'))
-                             and (not db or db == config.get('db')))
-    own = config if own_server else {}
+    # Configured credentials (and TLS setting) only for the configured server and database. An explicit
+    # empty url or db is a value, not "left out": it fails below instead of picking the configured one.
+    same_url = url is None or (_server_key(url) is not None and _server_key(url) == _server_key(config.get('url')))
+    same_db = db is None or db == config.get('db')
+    own = config if same_url and same_db else {}
 
-    url = url or config.get('url')
-    db = db or config.get('db')
+    url = url if url is not None else config.get('url')
+    db = db if db is not None else config.get('db')
     username = username or own.get('username')
     password = password or own.get('password')
     timeout = timeout or config.get('timeout', 30)

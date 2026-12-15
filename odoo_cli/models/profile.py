@@ -111,13 +111,19 @@ class ProfileManager:
 
         try:
             with open(self.config_path, "r") as f:
-                data = yaml.safe_load(f) or {}
+                data = yaml.safe_load(f)
         except Exception as exc:
             self.load_error = type(exc).__name__
             return
 
+        data = {} if data is None else data  # an empty file defines no profiles
+        profiles_data = data.get("profiles", {}) if isinstance(data, dict) else None
+        if not isinstance(profiles_data, dict) or not all(
+                isinstance(name, str) and name and isinstance(entry, dict) for name, entry in profiles_data.items()):
+            self.load_error = "invalid structure: 'profiles' must map names to settings"
+            return
+
         # Load profiles section
-        profiles_data = data.get("profiles", {})
         for name, profile_data in profiles_data.items():
             if isinstance(profile_data, dict):
                 self.profiles[name] = Profile(
