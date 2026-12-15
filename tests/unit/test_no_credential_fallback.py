@@ -105,10 +105,12 @@ def test_a_profile_without_credentials_sends_no_other_secret(home, sinks, profil
 def test_an_unreadable_profile_file_does_not_fall_back_to_dotenv(home, config_file, sinks, content):
     config_file.write_text(content)
     result = _run(home, '--json', 'exec', '-c', 'result = 1')
-    assert result.returncode != 0
+    assert result.returncode == 2
     assert 'Profile configuration could not be read' in result.stdout
+    assert '"error_type": "profile_not_found"' in result.stdout
     assert _leaked(sinks, PROFILE_SECRET, ENV_SECRET) == []
-    assert _run(home, '--json', 'config', 'list').returncode == 0  # offline commands still run
+    for offline in (['config', 'list'], ['profiles', 'list']):  # offline commands still run
+        assert _run(home, '--json', *offline).returncode == 0, offline
 
 
 def test_the_default_profile_still_connects_with_its_own_password(home, sinks):

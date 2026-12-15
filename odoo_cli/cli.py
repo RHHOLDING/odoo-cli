@@ -8,8 +8,7 @@ import os
 from typing import Optional
 from odoo_cli import __version__
 from odoo_cli.models.context import CliContext
-from odoo_cli.config import (PROFILE_SUGGESTION, ProfileConfigUnreadable, ProfileNotFoundError, load_config,
-                              validate_config)
+from odoo_cli.config import PROFILE_SUGGESTION, ProfileNotFoundError, load_config, validate_config
 from odoo_cli.utils.output import output_error
 from odoo_cli.help import print_llm_help
 from rich.console import Console
@@ -90,7 +89,7 @@ def cli(ctx, json, llm_help, force, allow_heavy_query, profile, config, url, db,
             timeout=timeout,
             verify_ssl=not no_verify_ssl
         )
-    except (ProfileNotFoundError, ProfileConfigUnreadable) as e:  # offline commands still run
+    except ProfileNotFoundError as e:
         config_dict, profile_error = {}, e
         if ctx.invoked_subcommand not in OFFLINE_COMMANDS:
             output_error(str(e), error_type='profile_not_found', suggestion=PROFILE_SUGGESTION, console=console,

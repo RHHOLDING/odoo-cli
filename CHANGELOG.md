@@ -8,9 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- Internal cleanup after review of 2.3.1, no behaviour change: `ProfileConfigUnreadable` is its own `ValueError`
-  (the CLI catches it next to `ProfileNotFoundError`, so offline commands still run), the profile-file structure check
-  is one helper, and the credential-fallback tests share a config-file fixture.
+- Internal cleanup after review of 2.3.1, no behaviour change: the profile-file structure check is one helper, a
+  comment is shorter, and the credential-fallback tests share a config-file fixture and check the exit code (2) and
+  `error_type` of an unreadable profile file, plus `profiles list` as a second offline command.
 
 ## [2.3.1] - 2026-12-15
 
