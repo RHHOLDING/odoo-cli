@@ -215,22 +215,24 @@ def load_config(
 
     # A profile file that exists but cannot be read must not leave the .env settings in charge: they may
     # belong to another server than the default profile. Offline commands still run (as for an unknown profile).
-    load_error = getattr(get_profile_manager(), 'load_error', None)
+    # One manager for every check below, so a concurrent reset cannot swap in an unchecked one.
+    pm = get_profile_manager()
+    load_error = getattr(pm, 'load_error', None)
     if load_error:
         global _profile_manager
-        _profile_manager = None  # read the file again next time: it may have been repaired
+        if _profile_manager is pm:
+            _profile_manager = None  # read the file again next time: it may have been repaired
         raise ProfileConfigUnreadable(load_error)
 
     # A named profile must exist: falling back to .env or the default profile would run the command
     # against a different database than the one asked for.
     if profile_name is not None:
-        known = get_profile_manager().list_profiles()
+        known = pm.list_profiles()
         if profile_name not in known:
             raise ProfileNotFoundError(profile_name, known)
 
     # Always try to load a profile (get_config will auto-select default if profile_name is None)
     try:
-        pm = get_profile_manager()
         profile_config = pm.get_config(profile_name)
         if profile_config:
             config.update(profile_config)  # Profile overwrites .env values

@@ -164,7 +164,8 @@ def test_a_repaired_profile_file_is_read_again_in_the_same_process(library, home
     with pytest.raises(config_module.ProfileConfigUnreadable):
         config_module.load_config()
     path.write_text(good)
-    assert config_module.load_config()['db'] == 'main_db'
+    repaired = config_module.load_config()
+    assert (repaired['_profile'], repaired['password']) == ('main', PROFILE_SECRET)
 
 
 def test_an_unreadable_profile_file_is_never_overwritten(home):
