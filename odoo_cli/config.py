@@ -217,6 +217,8 @@ def load_config(
     # belong to another server than the default profile. Offline commands still run (as for an unknown profile).
     load_error = getattr(get_profile_manager(), 'load_error', None)
     if load_error:
+        global _profile_manager
+        _profile_manager = None  # read the file again next time: it may have been repaired
         raise ProfileConfigUnreadable(load_error)
 
     # A named profile must exist: falling back to .env or the default profile would run the command

@@ -156,6 +156,17 @@ def test_tls_settings_of_the_configuration_stay_with_its_server(library, sinks, 
     assert library(url=sinks['other'][0], db='main_db', username='u', password='p').verify_ssl is True
 
 
+def test_a_repaired_profile_file_is_read_again_in_the_same_process(library, home):
+    path = home / '.config' / 'odoo-cli' / 'config.yaml'
+    good = path.read_text()
+    path.write_text('false\n')
+    import odoo_cli.config as config_module
+    with pytest.raises(config_module.ProfileConfigUnreadable):
+        config_module.load_config()
+    path.write_text(good)
+    assert config_module.load_config()['db'] == 'main_db'
+
+
 def test_an_unreadable_profile_file_is_never_overwritten(home):
     path = home / '.config' / 'odoo-cli' / 'config.yaml'
     path.write_text(path.read_text() + '  broken: null\n')

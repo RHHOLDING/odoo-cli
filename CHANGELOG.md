@@ -21,7 +21,7 @@ username or password is an error naming them (exit 1).
   spelling of the same server gets no configured credentials). An explicitly empty `url`/`db` is now an error instead
   of selecting the configured one.
 - A profile file that exists but cannot be read, or whose content is not a mapping of profile names to settings,
-  stops connecting commands instead of running on `.env` values (an empty file still defines no profiles); offline
+  stops connecting commands instead of running on `.env` values (an empty file, or one that is only YAML `null`, still defines no profiles, as before); offline
   commands (`config`, `profiles`, `context`) still run, and commands that write the file refuse instead of overwriting
   it with the readable part.
 

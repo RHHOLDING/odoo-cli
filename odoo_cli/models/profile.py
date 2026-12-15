@@ -119,7 +119,7 @@ class ProfileManager:
         data = {} if data is None else data  # an empty file defines no profiles
         profiles_data = data.get("profiles", {}) if isinstance(data, dict) else None
         if not isinstance(profiles_data, dict) or not all(
-                isinstance(name, str) and name and isinstance(entry, dict) for name, entry in profiles_data.items()):
+                isinstance(name, str) and isinstance(entry, dict) for name, entry in profiles_data.items()):
             self.load_error = "invalid structure: 'profiles' must map names to settings"
             return
 
