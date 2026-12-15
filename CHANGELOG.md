@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-15
+
+**Behaviour change (security): a profile without its own credentials fails instead of borrowing another profile's.**
+Before, when the resolved profile had no username or password, `get_odoo_client` loaded the configuration a second time
+without the profile name. That resolved the default profile, and its password was sent to the server of the profile that
+was asked for. Now the CLI hands `get_odoo_client` only the values of the profile it resolved: a missing url, db,
+username or password is an error naming them (exit 1).
+
+### Fixed
+- `get_odoo_client` has a new `config_fallback` argument; the CLI and `config test` pass `False`, so a profile is never
+  completed from a second configuration load, whatever its `readonly` value (also `readonly: null`).
+- Library calls (`config_fallback=True`, the default) still read the configuration, but use its username, password and
+  `verify_ssl` only when the call names no url and no db, or exactly the configured url and db (same string; any other
+  spelling of the same server gets no configured credentials). An explicitly empty `url`/`db` is now an error instead
+  of selecting the configured one.
+- A profile file that exists but cannot be read, or whose content is not a mapping of profile names to settings,
+  stops connecting commands instead of running on `.env` values (an empty file, or one that is only YAML `null`, still defines no profiles, as before); offline
+  commands (`config`, `profiles`, `context`) still run, and commands that write the file refuse instead of overwriting
+  it with the readable part.
+
+### Not changed
+- `--url`/`--db` on the command line still override the resolved profile's server and keep its credentials, as
+  before: an explicit operator override.
+
+### Added
+- Regression tests that run the CLI against local HTTP sinks and check that no configured secret reaches a server it
+  was not configured for.
+
 ## [2.3.0] - 2026-12-12
 
 **Behaviour change: no automatic retry. Every call is sent once, reads and login included.** 2.2.0 sent a request again

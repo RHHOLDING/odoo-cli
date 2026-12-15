@@ -44,6 +44,7 @@ class CliContext:
                 verify_ssl=self.config.get('verify_ssl', True),
                 readonly=self.config.get('readonly', False),
                 profile=self.config.get('_profile'),
+                config_fallback=False,
             )
             # Apply global force mode if set
             if self.force_mode:

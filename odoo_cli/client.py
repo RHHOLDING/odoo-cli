@@ -1024,6 +1024,7 @@ def get_odoo_client(
     verify_ssl: Optional[bool] = None,
     readonly: Optional[bool] = None,
     profile: Optional[str] = None,
+    config_fallback: bool = True,
 ) -> OdooClient:
     """
     Get configured Odoo JSON-RPC client instance.
@@ -1037,6 +1038,9 @@ def get_odoo_client(
         verify_ssl: Whether to verify SSL certificates
         readonly: If True, block all write operations
         profile: Name of the profile the settings came from, for error messages only
+        config_fallback: Fill values the caller left out from the configuration. The CLI passes False: it hands
+            over everything it resolved from one profile, and a second load would resolve the default profile.
+            Configured credentials are only used for the configured server (same url and database).
 
     Returns:
         Configured OdooClient instance
@@ -1047,24 +1051,26 @@ def get_odoo_client(
     # Import here to avoid circular dependency
     from odoo_cli.config import load_config
 
-    # Read the configuration only for what the caller left out: the CLI passes everything, readonly
-    # included, from the profile it resolved, and a second load would resolve ODOO_PROFILE again,
-    # ignoring --profile. Without an explicit readonly the configuration decides it.
-    config = {} if all([url, db, username, password]) and readonly is not None else load_config()
+    complete = all([url, db, username, password]) and readonly is not None
+    config = load_config() if config_fallback and not complete else {}
+    # Configured credentials (and TLS setting) only for the configured server and database. An explicit
+    # empty url or db is a value, not "left out": it fails below instead of picking the configured one.
+    # Same means the same string: any other spelling of the server simply gets no configured credentials.
+    own = config if (url is None or url == config.get('url')) and (db is None or db == config.get('db')) else {}
 
-    # Override with provided arguments
-    url = url or config.get('url')
-    db = db or config.get('db')
-    username = username or config.get('username')
-    password = password or config.get('password')
+    url = url if url is not None else config.get('url')
+    db = db if db is not None else config.get('db')
+    username = username or own.get('username')
+    password = password or own.get('password')
     timeout = timeout or config.get('timeout', 30)
-    verify_ssl = verify_ssl if verify_ssl is not None else config.get('verify_ssl', True)
+    verify_ssl = verify_ssl if verify_ssl is not None else own.get('verify_ssl', True)
     readonly = readonly if readonly is not None else config.get('readonly', False)
 
-    if not all([url, db, username, password]):
-        raise ValueError(
-            "Missing required configuration. Please provide URL, database, username, and password."
-        )
+    missing = [name for name, value in (('url', url), ('db', db), ('username', username), ('password', password))
+               if not value]
+    if missing:
+        source = f"profile '{profile}'" if profile else 'the given settings'
+        raise ValueError(f"Missing required configuration in {source}: {', '.join(missing)}.")
 
     client = OdooClient(
         url=url,

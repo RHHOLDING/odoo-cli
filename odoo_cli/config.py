@@ -40,6 +40,17 @@ class ProfileNotFoundError(ValueError):
         )
 
 
+class ProfileConfigUnreadable(ProfileNotFoundError):
+    """The profile config file exists but cannot be read or has an invalid structure."""
+
+    def __init__(self, reason: str):
+        ValueError.__init__(
+            self,
+            f"Profile configuration could not be read ({reason}). Nothing was run: an unreadable profile "
+            f"configuration never falls back to .env settings."
+        )
+
+
 # Maximum levels to search up for .env files
 MAX_PARENT_SEARCH_LEVELS = 5
 
@@ -115,10 +126,11 @@ def get_config_search_paths() -> List[Path]:
 def get_profile_manager():
     """Get or create ProfileManager instance."""
     global _profile_manager
-    if _profile_manager is None:
+    manager = _profile_manager  # one read: another thread may reset the cache at any time
+    if manager is None:
         from odoo_cli.models.profile import ProfileManager
-        _profile_manager = ProfileManager()
-    return _profile_manager
+        manager = _profile_manager = ProfileManager()
+    return manager
 
 
 def load_config(
@@ -202,16 +214,26 @@ def load_config(
     # an explicit --profile "" (an unset shell variable) is a name like any other.
     profile_name = profile if profile is not None else (os.getenv('ODOO_PROFILE') or None)
 
+    # A profile file that exists but cannot be read must not leave the .env settings in charge: they may
+    # belong to another server than the default profile. Offline commands still run (as for an unknown profile).
+    # One manager for every check below, so a concurrent reset cannot swap in an unchecked one.
+    pm = get_profile_manager()
+    load_error = getattr(pm, 'load_error', None)
+    if load_error:
+        global _profile_manager
+        if _profile_manager is pm:
+            _profile_manager = None  # read the file again next time: it may have been repaired
+        raise ProfileConfigUnreadable(load_error)
+
     # A named profile must exist: falling back to .env or the default profile would run the command
     # against a different database than the one asked for.
     if profile_name is not None:
-        known = get_profile_manager().list_profiles()
+        known = pm.list_profiles()
         if profile_name not in known:
             raise ProfileNotFoundError(profile_name, known)
 
     # Always try to load a profile (get_config will auto-select default if profile_name is None)
     try:
-        pm = get_profile_manager()
         profile_config = pm.get_config(profile_name)
         if profile_config:
             config.update(profile_config)  # Profile overwrites .env values
@@ -220,8 +242,10 @@ def load_config(
             if loaded_profile:
                 config['_config_source'] = f"profile:{loaded_profile.name}"
                 config['_profile'] = loaded_profile.name
-    except Exception:
-        pass  # Fall through to existing config
+    except Exception as exc:
+        # A named profile must not silently fall back to .env values, which may belong to another server.
+        if profile_name is not None:
+            raise ValueError(f"Profile '{profile_name}' could not be read: {type(exc).__name__}") from exc
 
     # Override with command-line arguments (highest priority)
     if url is not None:

@@ -69,6 +69,7 @@ class ProfileManager:
         """
         self.config_path = config_path or self._find_config_file()
         self.profiles: Dict[str, Profile] = {}
+        self.load_error: Optional[str] = None  # set when the config file exists but cannot be read
         self._legacy_config: Optional[Dict[str, Any]] = None
         self._load_profiles()
 
@@ -110,12 +111,19 @@ class ProfileManager:
 
         try:
             with open(self.config_path, "r") as f:
-                data = yaml.safe_load(f) or {}
-        except Exception:
+                data = yaml.safe_load(f)
+        except Exception as exc:
+            self.load_error = type(exc).__name__
+            return
+
+        data = {} if data is None else data  # an empty file defines no profiles
+        profiles_data = data.get("profiles", {}) if isinstance(data, dict) else None
+        if not isinstance(profiles_data, dict) or not all(
+                isinstance(name, str) and isinstance(entry, dict) for name, entry in profiles_data.items()):
+            self.load_error = "invalid structure: 'profiles' must map names to settings"
             return
 
         # Load profiles section
-        profiles_data = data.get("profiles", {})
         for name, profile_data in profiles_data.items():
             if isinstance(profile_data, dict):
                 self.profiles[name] = Profile(
@@ -281,6 +289,10 @@ class ProfileManager:
 
     def _save_profiles(self) -> None:
         """Save profiles to config file."""
+        if self.load_error:
+            # Only the readable part is in memory: writing it back would delete the rest of the file.
+            raise ValueError(f"Profile configuration could not be read ({self.load_error}); "
+                             "fix the file by hand, nothing was written")
         if not self.config_path:
             self.config_path = self._get_default_config_path()
 
