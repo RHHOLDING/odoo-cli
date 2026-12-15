@@ -1053,9 +1053,7 @@ def get_odoo_client(
 
     complete = all([url, db, username, password]) and readonly is not None
     config = load_config() if config_fallback and not complete else {}
-    # Configured credentials (and TLS setting) only for the configured server and database. An explicit
-    # empty url or db is a value, not "left out": it fails below instead of picking the configured one.
-    # Same means the same string: any other spelling of the server simply gets no configured credentials.
+    # Configured credentials and TLS setting only for exactly the configured url and db (an empty one is a value).
     own = config if (url is None or url == config.get('url')) and (db is None or db == config.get('db')) else {}
 
     url = url if url is not None else config.get('url')

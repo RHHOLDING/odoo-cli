@@ -41,7 +41,11 @@ class ProfileNotFoundError(ValueError):
 
 
 class ProfileConfigUnreadable(ProfileNotFoundError):
-    """The profile config file exists but cannot be read or has an invalid structure."""
+    """The profile config file exists but cannot be read or has an invalid structure.
+
+    A ``ProfileNotFoundError`` on purpose: callers that already catch that (the CLI, so offline commands still run,
+    and library code) handle an unreadable file the same way. Its message is its own, hence ``ValueError.__init__``.
+    """
 
     def __init__(self, reason: str):
         ValueError.__init__(

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Internal cleanup after review of 2.3.1, no behaviour change: the profile-file structure check is one helper, a
+  comment is shorter, and the credential-fallback tests share a config-file fixture and check the exit code (2) and
+  `error_type` of an unreadable profile file, plus `profiles list` as a second offline command.
+
 ## [2.3.1] - 2026-12-15
 
 **Behaviour change (security): a profile without its own credentials fails instead of borrowing another profile's.**
