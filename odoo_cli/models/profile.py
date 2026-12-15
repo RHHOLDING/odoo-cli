@@ -69,6 +69,7 @@ class ProfileManager:
         """
         self.config_path = config_path or self._find_config_file()
         self.profiles: Dict[str, Profile] = {}
+        self.load_error: Optional[str] = None  # set when the config file exists but cannot be read
         self._legacy_config: Optional[Dict[str, Any]] = None
         self._load_profiles()
 
@@ -111,7 +112,8 @@ class ProfileManager:
         try:
             with open(self.config_path, "r") as f:
                 data = yaml.safe_load(f) or {}
-        except Exception:
+        except Exception as exc:
+            self.load_error = type(exc).__name__
             return
 
         # Load profiles section

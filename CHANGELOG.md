@@ -10,18 +10,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Behaviour change (security): a profile without its own credentials fails instead of borrowing another profile's.**
 Before, when the resolved profile had no username or password, `get_odoo_client` loaded the configuration a second time
 without the profile name. That resolved the default profile, and its password was sent to the server of the profile that
-was asked for. Now the CLI never loads the configuration a second time: a missing url, db, username or password is an
-error naming the profile and the missing fields (exit 1, `error_type` as before).
+was asked for. Now the CLI hands `get_odoo_client` only the values of the profile it resolved: a missing url, db,
+username or password is an error naming them (exit 1).
 
 ### Fixed
-- `get_odoo_client` with an explicit `readonly` (the CLI and `profiles test` always pass it) uses only the settings
-  it was given. Without `readonly` it still reads the configuration, but takes its credentials only for the configured
-  server.
-- A named profile (`--profile`, `ODOO_PROFILE`) that cannot be read now fails instead of running on `.env` values.
+- `get_odoo_client` has a new `config_fallback` argument; the CLI and `config test` pass `False`, so a profile is never
+  completed from a second configuration load, whatever its `readonly` value (also `readonly: null`).
+- Library calls (`config_fallback=True`, the default) still read the configuration, but use its username, password and
+  `verify_ssl` only when the call names no url, or the configured server: same scheme and host, same path, same
+  database if one is given.
+- A named profile (`--profile`, `ODOO_PROFILE`) that cannot be read, or a profile file that exists but cannot be read,
+  now fails instead of running on `.env` values.
+
+### Not changed
+- `--url`/`--db` on the command line still override the resolved profile's server and keep its credentials, as
+  before: an explicit operator override.
 
 ### Added
-- Regression tests that run the CLI against a local HTTP sink and check that the default profile's password never
-  reaches it.
+- Regression tests that run the CLI against local HTTP sinks and check that no configured secret reaches a server it
+  was not configured for.
 
 ## [2.3.0] - 2026-12-12
 

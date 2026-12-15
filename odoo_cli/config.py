@@ -209,6 +209,12 @@ def load_config(
         if profile_name not in known:
             raise ProfileNotFoundError(profile_name, known)
 
+    # A profile file that exists but cannot be read must not leave the .env settings in charge: they may
+    # belong to another server than the default profile.
+    load_error = getattr(get_profile_manager(), 'load_error', None)
+    if load_error:
+        raise ValueError(f"Profile configuration could not be read: {load_error}")
+
     # Always try to load a profile (get_config will auto-select default if profile_name is None)
     try:
         pm = get_profile_manager()

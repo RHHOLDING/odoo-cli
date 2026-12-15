@@ -357,6 +357,9 @@ class OdooClient:
             verify_ssl: Whether to verify SSL certificates (default: True)
             readonly: If True, block all write operations (default: False)
             profile: Name of the profile the settings came from, for error messages only
+        config_fallback: Fill values the caller left out from the configuration. The CLI passes False: it hands
+            over everything it resolved from one profile, and a second load would resolve the default profile.
+            Configured credentials are only used for the configured server (same url and database).
         """
         # Ensure URL has a protocol
         if not re.match(r"^https?://", url, re.IGNORECASE):
@@ -1015,6 +1018,19 @@ class OdooClient:
         return self.search_read('hr.leave', domain, fields, limit=limit, context=context)
 
 
+def _server_key(url: Optional[str]) -> Optional[Tuple[str, str, str]]:
+    """Scheme and host (case-insensitive) plus path (case-sensitive) of ``url``, ignoring a trailing slash.
+
+    None for a url that cannot be parsed: it matches nothing (and the parser's message, which may quote a
+    password in the url, is never shown).
+    """
+    try:
+        parts = urllib.parse.urlsplit(str(url or '').strip())
+    except ValueError:
+        return None
+    return parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip('/')
+
+
 def get_odoo_client(
     url: Optional[str] = None,
     db: Optional[str] = None,
@@ -1024,6 +1040,7 @@ def get_odoo_client(
     verify_ssl: Optional[bool] = None,
     readonly: Optional[bool] = None,
     profile: Optional[str] = None,
+    config_fallback: bool = True,
 ) -> OdooClient:
     """
     Get configured Odoo JSON-RPC client instance.
@@ -1037,6 +1054,9 @@ def get_odoo_client(
         verify_ssl: Whether to verify SSL certificates
         readonly: If True, block all write operations
         profile: Name of the profile the settings came from, for error messages only
+        config_fallback: Fill values the caller left out from the configuration. The CLI passes False: it hands
+            over everything it resolved from one profile, and a second load would resolve the default profile.
+            Configured credentials are only used for the configured server (same url and database).
 
     Returns:
         Configured OdooClient instance
@@ -1047,21 +1067,19 @@ def get_odoo_client(
     # Import here to avoid circular dependency
     from odoo_cli.config import load_config
 
-    # The CLI passes one profile's values, readonly included: never fill them up from a second load (it would
-    # resolve the default profile and send its credentials to this server). Library calls without readonly
-    # read the configuration, and take its credentials only for the configured server.
-    config = {} if readonly is not None else load_config()
-    def norm(value):
-        return str(value or '').strip().rstrip('/').lower()
-    own_server = not url or norm(url) == norm(config.get('url'))
+    complete = all([url, db, username, password]) and readonly is not None
+    config = load_config() if config_fallback and not complete else {}
+    key = _server_key(url) if url else None
+    own_server = not url or (key is not None and key == _server_key(config.get('url'))
+                             and (not db or db == config.get('db')))
+    own = config if own_server else {}
 
-    # Override with provided arguments
     url = url or config.get('url')
     db = db or config.get('db')
-    username = username or (config.get('username') if own_server else None)
-    password = password or (config.get('password') if own_server else None)
+    username = username or own.get('username')
+    password = password or own.get('password')
     timeout = timeout or config.get('timeout', 30)
-    verify_ssl = verify_ssl if verify_ssl is not None else config.get('verify_ssl', True)
+    verify_ssl = verify_ssl if verify_ssl is not None else own.get('verify_ssl', True)
     readonly = readonly if readonly is not None else config.get('readonly', False)
 
     missing = [name for name, value in (('url', url), ('db', db), ('username', username), ('password', password))

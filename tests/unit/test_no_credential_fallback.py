@@ -1,9 +1,9 @@
-"""A profile without its own credentials must never borrow those of another profile or of a .env file.
+"""A profile's credentials must never reach another server.
 
 Before 2.3.1 a profile without a password made ``get_odoo_client`` load the configuration a second time,
 which resolved the default profile, and sent that profile's password to the first profile's server.
-These tests run the real CLI against a local HTTP sink and check that the default profile's password
-never reaches it.
+These tests run the real CLI against local HTTP sinks and check that no configured secret reaches a
+server it was not configured for.
 """
 
 import http.server
@@ -14,7 +14,8 @@ import threading
 
 import pytest
 
-SENTINEL = 'sentinel-default-profile-password'
+PROFILE_SECRET = 'sentinel-default-profile-password'
+ENV_SECRET = 'sentinel-dotenv-password'
 
 
 class _Sink(http.server.BaseHTTPRequestHandler):
@@ -27,20 +28,31 @@ class _Sink(http.server.BaseHTTPRequestHandler):
         pass
 
 
-@pytest.fixture
-def sink():
+def _start_sink():
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Sink)
     server.bodies = []
-    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
-    thread.start()
-    yield f'http://127.0.0.1:{server.server_port}', server.bodies
-    server.shutdown()
+    threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
+    return server
 
 
 @pytest.fixture
-def home(tmp_path, sink):
-    """A HOME whose default profile and .env carry the sentinel password; profile ``other`` has none."""
-    url = sink[0]
+def sinks():
+    """Two servers: ``main`` (where the profiles point) and ``other`` (only ever named by an override)."""
+    servers = {'main': _start_sink(), 'other': _start_sink()}
+    yield {name: (f'http://127.0.0.1:{s.server_port}', s.bodies) for name, s in servers.items()}
+    for server in servers.values():
+        server.shutdown()
+
+
+def _leaked(sinks, *secrets):
+    return [(name, secret) for name, (_url, bodies) in sinks.items() for secret in secrets
+            for body in bodies if secret.encode() in body]
+
+
+@pytest.fixture
+def home(tmp_path, sinks):
+    """A HOME with default profile ``main`` (password), ``other`` (none), ``nourl`` (none, readonly: null)."""
+    url = sinks['main'][0]
     config = tmp_path / '.config' / 'odoo-cli'
     config.mkdir(parents=True)
     (config / 'config.yaml').write_text(
@@ -50,13 +62,17 @@ def home(tmp_path, sink):
         f'    url: {url}\n'
         '    db: main_db\n'
         '    username: main-user\n'
-        f'    password: {SENTINEL}\n'
+        f'    password: {PROFILE_SECRET}\n'
         '  other:\n'
         f'    url: {url}\n'
         '    db: other_db\n'
-        '    username: other-user\n')
+        '    username: other-user\n'
+        '  nourl:\n'
+        '    db: nourl_db\n'
+        '    username: nourl-user\n'
+        '    readonly: null\n')
     (tmp_path / '.odoo-cli.env').write_text(
-        f'ODOO_URL={url}\nODOO_DB=main_db\nODOO_USERNAME=main-user\nODOO_PASSWORD={SENTINEL}\n')
+        f'ODOO_URL={url}\nODOO_DB=main_db\nODOO_USERNAME=main-user\nODOO_PASSWORD={ENV_SECRET}\n')
     return tmp_path
 
 
@@ -66,30 +82,60 @@ def _run(home, *args):
                           env=env, cwd=str(home), timeout=60)
 
 
-@pytest.mark.parametrize('extra', [[], ['--url', 'http://127.0.0.1:9', '--db', 'x']])
-def test_a_profile_without_password_never_sends_the_default_profile_password(home, sink, extra):
-    _url, bodies = sink
-    result = _run(home, '--json', '-p', 'other', *extra, 'exec', '-c', 'result = 1')
+@pytest.mark.parametrize('profile, override', [
+    ('other', False),   # no password: must not borrow the default profile's
+    ('other', True),    # same, with --url/--db naming another server
+    ('nourl', False),   # no url and readonly: null: must not fall back to the default profile's server
+])
+def test_a_profile_without_credentials_sends_no_other_secret(home, sinks, profile, override):
+    extra = ['--url', sinks['other'][0], '--db', 'x'] if override else []
+    result = _run(home, '--json', '-p', profile, *extra, 'exec', '-c', 'result = 1')
     assert result.returncode != 0
-    assert 'password' in result.stdout
-    assert not any(SENTINEL.encode() in body for body in bodies)
+    assert 'Missing required configuration' in result.stdout
+    assert _leaked(sinks, PROFILE_SECRET, ENV_SECRET) == []
 
 
-def test_a_library_call_for_another_server_takes_no_configured_credentials(home, monkeypatch):
+def test_an_unreadable_profile_file_does_not_fall_back_to_dotenv(home, sinks):
+    (home / '.config' / 'odoo-cli' / 'config.yaml').write_text('profiles: [unclosed\n')
+    result = _run(home, '--json', 'exec', '-c', 'result = 1')
+    assert result.returncode != 0
+    assert _leaked(sinks, PROFILE_SECRET, ENV_SECRET) == []
+
+
+def test_the_default_profile_still_connects_with_its_own_password(home, sinks):
+    _run(home, '--json', 'exec', '-c', 'result = 1')
+    assert _leaked(sinks, PROFILE_SECRET) == [('main', PROFILE_SECRET)]
+
+
+@pytest.fixture
+def library(home, monkeypatch):
+    """``get_odoo_client`` reading the HOME above, as a library caller would."""
     monkeypatch.setenv('HOME', str(home))
     monkeypatch.setenv('XDG_CONFIG_HOME', str(home / '.config'))
     monkeypatch.chdir(home)
-    for name in ('ODOO_URL', 'ODOO_DB', 'ODOO_USERNAME', 'ODOO_PASSWORD', 'ODOO_PROFILE', 'ODOO_CONFIG'):
+    for name in ('ODOO_URL', 'ODOO_DB', 'ODOO_USERNAME', 'ODOO_PASSWORD', 'ODOO_PROFILE', 'ODOO_CONFIG',
+                 'ODOO_NO_VERIFY_SSL'):
         monkeypatch.delenv(name, raising=False)
     import odoo_cli.config as config_module
     from odoo_cli.client import get_odoo_client
     monkeypatch.setattr(config_module, '_profile_manager', None)
+    return get_odoo_client
+
+
+@pytest.mark.parametrize('server, db', [('other', 'main_db'), ('main', 'another_db')])
+def test_a_library_call_for_another_server_or_database_takes_no_configured_credentials(library, sinks, server,
+                                                                                       db):
     with pytest.raises(ValueError, match='password'):
-        get_odoo_client(url='http://127.0.0.1:9', db='x', username='someone')
+        library(url=sinks[server][0], db=db, username='someone')
 
 
-def test_the_default_profile_still_connects_with_its_own_password(home, sink):
-    _url, bodies = sink
-    _run(home, '--json', 'exec', '-c', 'result = 1')
-    assert any(SENTINEL.encode() in body for body in bodies)  # its own server: the sink
-
+@pytest.mark.parametrize('kwargs', [
+    {'readonly': True},                   # nothing named: the configuration decides
+    {'url': 'MAIN/', 'db': 'main_db'},    # the configured server, other case and a trailing slash
+])
+def test_a_library_call_for_the_configured_server_still_uses_its_credentials(library, sinks, kwargs):
+    if 'url' in kwargs:
+        kwargs = {**kwargs, 'url': sinks['main'][0].upper() + '/'}
+    with pytest.raises(Exception):  # the sink answers HTTP 500: what matters is what was sent
+        library(**kwargs)
+    assert _leaked(sinks, PROFILE_SECRET) == [('main', PROFILE_SECRET)]
