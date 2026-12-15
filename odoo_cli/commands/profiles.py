@@ -192,6 +192,7 @@ def test_profile(ctx: Optional[CliContext], profile_name: str, json_mode: bool):
             timeout=profile.timeout,
             verify_ssl=profile.verify_ssl,
             readonly=profile.readonly,
+            profile=profile_name,
         )
 
         # Test with a simple call

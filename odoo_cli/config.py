@@ -220,8 +220,10 @@ def load_config(
             if loaded_profile:
                 config['_config_source'] = f"profile:{loaded_profile.name}"
                 config['_profile'] = loaded_profile.name
-    except Exception:
-        pass  # Fall through to existing config
+    except Exception as exc:
+        # A named profile must not silently fall back to .env values, which may belong to another server.
+        if profile_name is not None:
+            raise ValueError(f"Profile '{profile_name}' could not be read: {type(exc).__name__}") from exc
 
     # Override with command-line arguments (highest priority)
     if url is not None:

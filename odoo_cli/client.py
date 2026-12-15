@@ -1047,24 +1047,28 @@ def get_odoo_client(
     # Import here to avoid circular dependency
     from odoo_cli.config import load_config
 
-    # Read the configuration only for what the caller left out: the CLI passes everything, readonly
-    # included, from the profile it resolved, and a second load would resolve ODOO_PROFILE again,
-    # ignoring --profile. Without an explicit readonly the configuration decides it.
-    config = {} if all([url, db, username, password]) and readonly is not None else load_config()
+    # The CLI passes one profile's values, readonly included: never fill them up from a second load (it would
+    # resolve the default profile and send its credentials to this server). Library calls without readonly
+    # read the configuration, and take its credentials only for the configured server.
+    config = {} if readonly is not None else load_config()
+    def norm(value):
+        return str(value or '').strip().rstrip('/').lower()
+    own_server = not url or norm(url) == norm(config.get('url'))
 
     # Override with provided arguments
     url = url or config.get('url')
     db = db or config.get('db')
-    username = username or config.get('username')
-    password = password or config.get('password')
+    username = username or (config.get('username') if own_server else None)
+    password = password or (config.get('password') if own_server else None)
     timeout = timeout or config.get('timeout', 30)
     verify_ssl = verify_ssl if verify_ssl is not None else config.get('verify_ssl', True)
     readonly = readonly if readonly is not None else config.get('readonly', False)
 
-    if not all([url, db, username, password]):
-        raise ValueError(
-            "Missing required configuration. Please provide URL, database, username, and password."
-        )
+    missing = [name for name, value in (('url', url), ('db', db), ('username', username), ('password', password))
+               if not value]
+    if missing:
+        source = f"profile '{profile}'" if profile else 'the given settings'
+        raise ValueError(f"Missing required configuration in {source}: {', '.join(missing)}.")
 
     client = OdooClient(
         url=url,

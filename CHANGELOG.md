@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-15
+
+**Behaviour change (security): a profile without its own credentials fails instead of borrowing another profile's.**
+Before, when the resolved profile had no username or password, `get_odoo_client` loaded the configuration a second time
+without the profile name. That resolved the default profile, and its password was sent to the server of the profile that
+was asked for. Now the CLI never loads the configuration a second time: a missing url, db, username or password is an
+error naming the profile and the missing fields (exit 1, `error_type` as before).
+
+### Fixed
+- `get_odoo_client` with an explicit `readonly` (the CLI and `profiles test` always pass it) uses only the settings
+  it was given. Without `readonly` it still reads the configuration, but takes its credentials only for the configured
+  server.
+- A named profile (`--profile`, `ODOO_PROFILE`) that cannot be read now fails instead of running on `.env` values.
+
+### Added
+- Regression tests that run the CLI against a local HTTP sink and check that the default profile's password never
+  reaches it.
+
 ## [2.3.0] - 2026-12-12
 
 **Behaviour change: no automatic retry. Every call is sent once, reads and login included.** 2.2.0 sent a request again
