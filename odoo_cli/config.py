@@ -126,10 +126,11 @@ def get_config_search_paths() -> List[Path]:
 def get_profile_manager():
     """Get or create ProfileManager instance."""
     global _profile_manager
-    if _profile_manager is None:
+    manager = _profile_manager  # one read: another thread may reset the cache at any time
+    if manager is None:
         from odoo_cli.models.profile import ProfileManager
-        _profile_manager = ProfileManager()
-    return _profile_manager
+        manager = _profile_manager = ProfileManager()
+    return manager
 
 
 def load_config(
