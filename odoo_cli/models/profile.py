@@ -57,6 +57,12 @@ class Profile:
         }
 
 
+def _maps_names_to_settings(profiles_data: Any) -> bool:
+    """Whether ``profiles_data`` is a mapping of profile names to settings mappings."""
+    return isinstance(profiles_data, dict) and all(
+        isinstance(name, str) and isinstance(entry, dict) for name, entry in profiles_data.items())
+
+
 class ProfileManager:
     """Manages environment profiles from config file."""
 
@@ -118,8 +124,7 @@ class ProfileManager:
 
         data = {} if data is None else data  # an empty file defines no profiles
         profiles_data = data.get("profiles", {}) if isinstance(data, dict) else None
-        if not isinstance(profiles_data, dict) or not all(
-                isinstance(name, str) and isinstance(entry, dict) for name, entry in profiles_data.items()):
+        if not _maps_names_to_settings(profiles_data):
             self.load_error = "invalid structure: 'profiles' must map names to settings"
             return
 

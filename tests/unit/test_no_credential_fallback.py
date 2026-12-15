@@ -77,6 +77,11 @@ def home(tmp_path, sinks):
     return tmp_path
 
 
+@pytest.fixture
+def config_file(home):
+    return home / '.config' / 'odoo-cli' / 'config.yaml'
+
+
 def _run(home, *args):
     env = {'PATH': os.environ.get('PATH', ''), 'HOME': str(home), 'XDG_CONFIG_HOME': str(home / '.config')}
     return subprocess.run([sys.executable, '-m', 'odoo_cli.cli', *args], capture_output=True, text=True,
@@ -97,8 +102,8 @@ def test_a_profile_without_credentials_sends_no_other_secret(home, sinks, profil
 
 
 @pytest.mark.parametrize('content', ['profiles: [unclosed\n', 'profiles:\n  main: null\n', 'false\n'])
-def test_an_unreadable_profile_file_does_not_fall_back_to_dotenv(home, sinks, content):
-    (home / '.config' / 'odoo-cli' / 'config.yaml').write_text(content)
+def test_an_unreadable_profile_file_does_not_fall_back_to_dotenv(home, config_file, sinks, content):
+    config_file.write_text(content)
     result = _run(home, '--json', 'exec', '-c', 'result = 1')
     assert result.returncode != 0
     assert 'Profile configuration could not be read' in result.stdout
@@ -156,35 +161,29 @@ def test_tls_settings_of_the_configuration_stay_with_its_server(library, sinks, 
     assert library(url=sinks['other'][0], db='main_db', username='u', password='p').verify_ssl is True
 
 
-def test_a_repaired_profile_file_is_read_again_in_the_same_process(library, home):
-    path = home / '.config' / 'odoo-cli' / 'config.yaml'
-    good = path.read_text()
-    path.write_text('false\n')
+def test_a_repaired_profile_file_is_read_again_in_the_same_process(library, config_file):
+    good = config_file.read_text()
+    config_file.write_text('false\n')
     import odoo_cli.config as config_module
     with pytest.raises(config_module.ProfileConfigUnreadable):
         config_module.load_config()
-    path.write_text(good)
+    config_file.write_text(good)
     repaired = config_module.load_config()
     assert (repaired['_profile'], repaired['password']) == ('main', PROFILE_SECRET)
 
 
-def test_an_unreadable_profile_file_is_never_overwritten(home):
-    path = home / '.config' / 'odoo-cli' / 'config.yaml'
-    path.write_text(path.read_text() + '  broken: null\n')
-    before = path.read_text()
+def test_an_unreadable_profile_file_is_never_overwritten(home, config_file):
+    config_file.write_text(config_file.read_text() + '  broken: null\n')
+    before = config_file.read_text()
     result = _run(home, '--json', 'config', 'add', 'new', '--url', 'https://x.example', '--db', 'x',
                   '--username', 'u', '--password', 'p')
     assert result.returncode != 0
-    assert path.read_text() == before
+    assert config_file.read_text() == before
 
 
-@pytest.mark.parametrize('kwargs', [
-    {'readonly': True},                   # nothing named: the configuration decides
-    {'url': 'MAIN', 'db': 'main_db'},     # exactly the configured url and db
-])
-def test_a_library_call_for_the_configured_server_still_uses_its_credentials(library, sinks, kwargs):
-    if 'url' in kwargs:
-        kwargs = {**kwargs, 'url': sinks['main'][0]}
+@pytest.mark.parametrize('name_server', [False, True])  # nothing named, or exactly the configured url and db
+def test_a_library_call_for_the_configured_server_still_uses_its_credentials(library, sinks, name_server):
+    kwargs = {'url': sinks['main'][0], 'db': 'main_db'} if name_server else {'readonly': True}
     with pytest.raises(Exception):  # the sink answers HTTP 500: what matters is what was sent
         library(**kwargs)
     assert _leaked(sinks, PROFILE_SECRET) == [('main', PROFILE_SECRET)]
