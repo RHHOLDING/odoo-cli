@@ -1015,28 +1015,6 @@ class OdooClient:
         return self.search_read('hr.leave', domain, fields, limit=limit, context=context)
 
 
-def _server_key(url: Optional[str]) -> Optional[Tuple[str, ...]]:
-    """What decides where a request to ``url`` goes: scheme and host case-insensitive (``https://`` assumed
-    as OdooClient does, default port dropped), path, query and fragment exact, a trailing slash ignored.
-
-    None for a url that cannot be parsed: it matches nothing (and the parser's message, which may quote a
-    password in the url, is never shown).
-    """
-    text = str(url or '')
-    if '://' not in text:
-        text = 'https://' + text
-    try:
-        parts = urllib.parse.urlsplit(text)
-        port = parts.port
-    except ValueError:
-        return None
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or '').lower()
-    if port is not None and port != {'https': 443, 'http': 80}.get(scheme):
-        host = f'{host}:{port}'
-    return scheme, parts.username or '', host, parts.path.rstrip('/'), parts.query, parts.fragment
-
-
 def get_odoo_client(
     url: Optional[str] = None,
     db: Optional[str] = None,
@@ -1077,9 +1055,8 @@ def get_odoo_client(
     config = load_config() if config_fallback and not complete else {}
     # Configured credentials (and TLS setting) only for the configured server and database. An explicit
     # empty url or db is a value, not "left out": it fails below instead of picking the configured one.
-    same_url = url is None or (_server_key(url) is not None and _server_key(url) == _server_key(config.get('url')))
-    same_db = db is None or db == config.get('db')
-    own = config if same_url and same_db else {}
+    # Same means the same string: any other spelling of the server simply gets no configured credentials.
+    own = config if (url is None or url == config.get('url')) and (db is None or db == config.get('db')) else {}
 
     url = url if url is not None else config.get('url')
     db = db if db is not None else config.get('db')

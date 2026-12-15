@@ -132,6 +132,8 @@ def library(home, monkeypatch):
     {'db': 'another_db'},                      # no url: the configured server, but another database
     {'server': 'main', 'suffix': '/proxy', 'db': 'main_db'},
     {'server': 'main', 'suffix': '/?route=b', 'db': 'main_db'},
+    {'server': 'main', 'suffix': '/', 'db': 'main_db'},
+    {'server': 'main', 'suffix': '#b', 'db': 'main_db'},
 ])
 def test_a_library_call_for_another_server_or_database_takes_no_configured_credentials(library, sinks, target):
     kwargs = {'db': target['db'], 'username': 'someone'}
@@ -154,27 +156,23 @@ def test_tls_settings_of_the_configuration_stay_with_its_server(library, sinks, 
     assert library(url=sinks['other'][0], db='main_db', username='u', password='p').verify_ssl is True
 
 
-@pytest.mark.parametrize('a, b, same', [
-    ('https://odoo.example', 'odoo.example', True),
-    ('https://odoo.example', 'HTTPS://Odoo.Example:443/', True),
-    ('https://odoo.example', 'http://odoo.example', False),
-    ('https://odoo.example', 'https://odoo.example:8443', False),
-    ('https://odoo.example', 'https://odoo.example/b', False),
-    ('https://odoo.example', 'https://odoo.example?db=b', False),
-    ('https://odoo.example', 'https://evil.example#odoo.example', False),
-])
-def test_server_key(a, b, same):
-    from odoo_cli.client import _server_key
-    assert (_server_key(a) == _server_key(b)) is same
+def test_an_unreadable_profile_file_is_never_overwritten(home):
+    path = home / '.config' / 'odoo-cli' / 'config.yaml'
+    path.write_text(path.read_text() + '  broken: null\n')
+    before = path.read_text()
+    result = _run(home, '--json', 'config', 'add', 'new', '--url', 'https://x.example', '--db', 'x',
+                  '--username', 'u', '--password', 'p')
+    assert result.returncode != 0
+    assert path.read_text() == before
 
 
 @pytest.mark.parametrize('kwargs', [
     {'readonly': True},                   # nothing named: the configuration decides
-    {'url': 'MAIN/', 'db': 'main_db'},    # the configured server, other case and a trailing slash
+    {'url': 'MAIN', 'db': 'main_db'},     # exactly the configured url and db
 ])
 def test_a_library_call_for_the_configured_server_still_uses_its_credentials(library, sinks, kwargs):
     if 'url' in kwargs:
-        kwargs = {**kwargs, 'url': sinks['main'][0].upper() + '/'}
+        kwargs = {**kwargs, 'url': sinks['main'][0]}
     with pytest.raises(Exception):  # the sink answers HTTP 500: what matters is what was sent
         library(**kwargs)
     assert _leaked(sinks, PROFILE_SECRET) == [('main', PROFILE_SECRET)]

@@ -289,6 +289,10 @@ class ProfileManager:
 
     def _save_profiles(self) -> None:
         """Save profiles to config file."""
+        if self.load_error:
+            # Only the readable part is in memory: writing it back would delete the rest of the file.
+            raise ValueError(f"Profile configuration could not be read ({self.load_error}); "
+                             "fix the file by hand, nothing was written")
         if not self.config_path:
             self.config_path = self._get_default_config_path()
 

@@ -17,12 +17,13 @@ username or password is an error naming them (exit 1).
 - `get_odoo_client` has a new `config_fallback` argument; the CLI and `config test` pass `False`, so a profile is never
   completed from a second configuration load, whatever its `readonly` value (also `readonly: null`).
 - Library calls (`config_fallback=True`, the default) still read the configuration, but use its username, password and
-  `verify_ssl` only for the configured server and database: scheme and host case-insensitive (default port and
-  `https://` as OdooClient assumes them), path, query and fragment exact. A `db` alone that differs, an unparsable url,
-  or an explicitly empty `url`/`db` (an error now, not "use the configured one") never gets them.
-- A profile file that exists but cannot be read or has an invalid structure (not a mapping, a profile that is not a
-  mapping) stops connecting commands instead of running on `.env` values; offline commands (`config`, `profiles`,
-  `context`) still run.
+  `verify_ssl` only when the call names no url and no db, or exactly the configured url and db (same string; any other
+  spelling of the same server gets no configured credentials). An explicitly empty `url`/`db` is now an error instead
+  of selecting the configured one.
+- A profile file that exists but cannot be read, or whose content is not a mapping of profile names to settings,
+  stops connecting commands instead of running on `.env` values (an empty file still defines no profiles); offline
+  commands (`config`, `profiles`, `context`) still run, and commands that write the file refuse instead of overwriting
+  it with the readable part.
 
 ### Not changed
 - `--url`/`--db` on the command line still override the resolved profile's server and keep its credentials, as
